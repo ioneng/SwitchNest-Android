@@ -31,7 +31,9 @@ class HotspotService : Service() {
                 detectedIp = ""
                 stopHttp()
                 stopDns()
+                stopProxy()
             }
+            if (proxy?.networkAvailable() == false) stopProxy("Upstream network lost; restart manually")
             missingSamples = if (hotspotIp.isEmpty()) missingSamples + 1 else 0
             if (missingSamples >= 4) {
                 recover("Hotspot interface lost; attempting bounded recovery")
@@ -214,6 +216,50 @@ class HotspotService : Service() {
             refreshHttp.run()
         } catch (e: Exception) { httpStatus = "HTTP test unavailable: ${e.message}" }
     }
+    // Experimental listener is separate from the existing local responder.
+    // Never restart it automatically or enable it for Wi-Fi Direct.
+    private var proxy: GithubProxy? = null
+    var proxyStatus by mutableStateOf("Proxy off")
+        private set
+    var proxyActive by mutableStateOf(false)
+        private set
+    private val refreshProxy = object : Runnable {
+        override fun run() {
+            val current = proxy ?: return
+            if (!current.isRunning() || !current.networkAvailable()) {
+                stopProxy("Proxy stopped: listener or upstream unavailable")
+                return
+            }
+            proxyStatus = current.status()
+            ticker.postDelayed(this, 1000)
+        }
+    }
+    fun startProxy() {
+        if (ui.state != HotspotState.ACTIVE || direct || reservation == null) {
+            proxyStatus = "Experimental proxy requires AndroidShare (local-only hotspot)"
+            return
+        }
+        stopProxy()
+        try {
+            val iface = candidates().singleOrNull() ?: error("Unique hotspot interface unavailable")
+            val address = iface.address as? Inet4Address ?: error("IPv4 unavailable")
+            val network = NetworkRoutes.validatedInternet() ?: error("No validated Wi-Fi or cellular upstream")
+            val instance = GithubProxy(address, iface.networkPrefixLength.toInt(), network)
+            instance.start()
+            proxy = instance
+            proxyActive = true
+            refreshProxy.run()
+        } catch (e: Exception) {
+            stopProxy("Proxy unavailable: ${e.javaClass.simpleName}: ${e.message.orEmpty()}")
+        }
+    }
+    fun stopProxy(reason: String = "Proxy off") {
+        ticker.removeCallbacks(refreshProxy)
+        proxy?.close()
+        proxy = null
+        proxyActive = false
+        proxyStatus = reason
+    }
     private var dns: DnsService? = null
     var dnsStatus by mutableStateOf("DNS stopped")
         private set
@@ -379,6 +425,7 @@ class HotspotService : Service() {
         ticker.removeCallbacks(health)
         groupCheckPending = false
         ticker.removeCallbacks(retry)
+        stopProxy()
         stopHttp()
         stopDns()
         directInterface = null

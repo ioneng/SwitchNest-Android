@@ -355,6 +355,19 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                     OutlinedButton(onClick=detectHotspot) { Text("Detect hotspot IPv4") }
                     OutlinedButton(onClick=startHttp) { Text("Restart compatibility responder") }
                     Text(httpStatus)
+                    HorizontalDivider()
+                    Text("Experimental GitHub proxy — test devices only",style=MaterialTheme.typography.titleSmall)
+                    Text("AndroidShare only. HTTPS CONNECT to selected GitHub hosts on port 443. No internet forwarding. Test IPv4 and IPv6 isolation separately before connecting any console.")
+                    val proxyService = HotspotService.instance
+                    OutlinedButton(
+                        enabled=proxyService != null && proxyService.proxyActive == false,
+                        onClick={proxyService?.startProxy()}
+                    ) { Text("Start GitHub test proxy (8081)") }
+                    OutlinedButton(
+                        enabled=proxyService?.proxyActive == true,
+                        onClick={proxyService?.stopProxy()}
+                    ) { Text("Stop GitHub test proxy") }
+                    Text(proxyService?.proxyStatus ?: "Proxy off")
                 } else Text("Start the hotspot to run network diagnostics.")
             }
             SettingsSection("Troubleshooting","Connection help and common issues",helpSettings,{helpSettings=!helpSettings}) {

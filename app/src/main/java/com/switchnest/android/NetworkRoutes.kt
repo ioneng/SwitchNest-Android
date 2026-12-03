@@ -17,6 +17,21 @@ object NetworkRoutes {
                 cm.getLinkProperties(n)?.linkAddresses?.any { it.address == source } == true
         }
     }
+    // No default-network fallback for the experimental proxy.
+    fun isValidatedInternet(network: Network): Boolean {
+        val c = manager?.getNetworkCapabilities(network) ?: return false
+        return c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+    }
+    fun validatedInternet(): Network? {
+        val cm = manager ?: return null
+        val candidates = cm.allNetworks.filter(::isValidatedInternet)
+        return cm.activeNetwork?.takeIf { it in candidates }
+            ?: candidates.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true }
+            ?: candidates.firstOrNull()
+    }
     fun internet(url: URL): URLConnection {
         val cm = manager ?: return url.openConnection()
         val networks = cm.allNetworks.filter { n ->
