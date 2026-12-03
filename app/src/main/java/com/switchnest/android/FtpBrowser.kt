@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import org.apache.commons.net.ftp.FTPClient
+import org.apache.commons.net.ftp.FTPFile
 import java.net.InetAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -77,6 +78,8 @@ object BrowserPresentation {
     fun label(entry: BrowserEntry, selected: Boolean): String =
         (if (selected) "✓ " else "") + (if (entry.directory) "📁 " else "📄 ") + entry.name + (if (entry.directory) "" else " • " + size(entry.size))
 }
+
+private class DirectoryUnavailable(path: String) : java.io.IOException("Directory unavailable: $path (550)")
 
 object FtpBrowser {
     @Synchronized fun <T> exclusive(action: () -> T): T = action()
@@ -138,22 +141,35 @@ object FtpBrowser {
     fun list(source: InetAddress, target: InetAddress, port: Int, path: String): List<BrowserEntry> = session(source, target, port) { client ->
             require(validPath(path)) { "Invalid remote directory path" }
             val files = client.listFiles(path)
+            if (client.replyCode == 550) throw DirectoryUnavailable(path)
             check(client.replyCode in 200..299) { "Directory listing failed: ${client.replyCode}" }
             files.filter { validName(it.name) && (it.isDirectory || it.isFile) }
                 .map { BrowserEntry(it.name, it.isDirectory, it.size) }
                 .sortedWith(compareBy<BrowserEntry> { !it.directory }.thenBy { it.name.lowercase() })
     }
+    internal fun isCivappInbox(path: String, name: String, entries: Array<FTPFile>): Boolean =
+        path == "/Install civapp" && name.endsWith(".civapp", ignoreCase = true) &&
+            entries.any { it.isFile && it.name == "drop civapp here" }
+
     fun upload(source: InetAddress, target: InetAddress, port: Int, path: String, name: String, input: java.io.InputStream, monitor: TransferMonitor) = session(source, target, port) { client ->
         require(validName(name) && validPath(path))
         val finalPath = path.trimEnd('/') + "/" + name
-        val temp = path.trimEnd('/') + "/.switchnest-" + java.util.UUID.randomUUID() + ".part"
-        fun ensureAbsent() {
+        fun ensureAbsent(): Array<FTPFile> {
             val files = client.listFiles(path)
             check(client.replyCode in 200..299) { "Cannot verify destination" }
             check(files.none { it.name.equals(name, ignoreCase = true) }) { "Destination already exists; overwrite disabled" }
+            return files
         }
         monitor.check()
-        ensureAbsent()
+        val entries = ensureAbsent()
+        if (isCivappInbox(path, name, entries)) {
+            // STOR submits the installation. The inbox consumes the package on success.
+            monitor.finalizeTransfer()
+            client.setCopyStreamListener(monitor.listener())
+            check(client.storeFile(finalPath, input)) { "Package submission failed: ${client.replyCode}" }
+            return@session
+        }
+        val temp = path.trimEnd('/') + "/.switchnest-" + java.util.UUID.randomUUID() + ".part"
         client.setCopyStreamListener(monitor.listener())
         var completed = false
         try {
@@ -245,7 +261,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
                 val (source,target)=endpoints()
                 FtpBrowser.list(source, target, port, path)
             } }
-            result.onSuccess { if(path!=remotePath) { when(history) { -1 -> { if(backPaths.isNotEmpty()) backPaths.removeAt(backPaths.lastIndex); forwardPaths.add(remotePath) }; 1 -> { if(forwardPaths.isNotEmpty()) forwardPaths.removeAt(forwardPaths.lastIndex); backPaths.add(remotePath) }; else -> { backPaths.add(remotePath); forwardPaths.clear() } } }; remotePath = path; remote = it; loadedPath = path }.onFailure { loadedPath = null }
+            result.onSuccess { if(path!=remotePath) { when(history) { -1 -> { if(backPaths.isNotEmpty()) backPaths.removeAt(backPaths.lastIndex); forwardPaths.add(remotePath) }; 1 -> { if(forwardPaths.isNotEmpty()) forwardPaths.removeAt(forwardPaths.lastIndex); backPaths.add(remotePath) }; else -> { backPaths.add(remotePath); forwardPaths.clear() } } }; remotePath = path; remote = it; loadedPath = path }.onFailure { if (it !is DirectoryUnavailable) loadedPath = null }
             status = result.fold({ "${it.size} entries" }, { it.message ?: "FTP connection failed" })
             busy = false
         }
@@ -261,7 +277,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     var stopQueue by remember { mutableStateOf(false) }
     var batchTotal by remember { mutableIntStateOf(0) }
     fun enqueue(entry: BrowserEntry, upload: Boolean) {
-        if(busy || results.isNotEmpty() || queue.any { it.upload != upload }) return
+        if(busy || queue.any { it.upload != upload }) return
         val item = QueueItem(entry, upload)
         if (item in queue) queue.remove(item) else queue.add(item)
         results.clear()
@@ -410,7 +426,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         }
     }
     fun beginDownload(entries:List<BrowserEntry>) {
-        if(!active || busy || loadedPath!=remotePath || queue.isNotEmpty() || results.isNotEmpty() || entries.isEmpty()) return
+        if(!active || busy || loadedPath!=remotePath || queue.isNotEmpty() || entries.isEmpty()) return
         downloadSource=remotePath;downloadItems=entries.toList();destinationPicker.launch(null)
     }
     var copyItems by remember { mutableStateOf(emptyList<BrowserEntry>()) }
@@ -425,7 +441,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     var copyName by remember { mutableStateOf("") }
     var copyCreating by remember { mutableStateOf(false) }
     fun beginCopy(entries:List<BrowserEntry>) {
-        if(!active || busy || queue.isNotEmpty() || results.isNotEmpty() || tree==null || entries.isEmpty()) return
+        if(!active || busy || queue.isNotEmpty() || tree==null || entries.isEmpty()) return
         copyRoot=tree;copyFolder=localPath.lastOrNull();copyPath="/";copyReady=false;copyItems=entries.toList()
     }
     LaunchedEffect(copyItems,copyPath,copyRefresh) {
@@ -472,7 +488,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     var favorites by remember { mutableStateOf(bookmarks.getStringSet("paths",emptySet()).orEmpty().filter { FtpBrowser.validPath(it) }.sorted()) }
     var showProfiles by remember { mutableStateOf(false) }
     var showFavorites by remember { mutableStateOf(false) }
-    val navigationAllowed = !busy && queue.isEmpty() && results.isEmpty() && pending==null && operation.isEmpty()
+    val navigationAllowed = !busy && queue.isEmpty() && pending==null && operation.isEmpty()
     var addressInput by remember(showProfiles,targetIp) { mutableStateOf(targetIp) }
     var portInput by remember(showProfiles,port) { mutableStateOf(if(port in 1..65535) port.toString() else "1337") }
     val connectionLabel = if(!active || targetIp.isBlank()) "FTP Disconnected" else if(busy && loadedPath==null) "Connecting…" else if(loadedPath!=null) "FTP Connected" else "FTP Disconnected"
@@ -558,14 +574,14 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
             val wide = maxWidth >= 600.dp
             val phonePanel: @Composable (Modifier) -> Unit = { modifier ->
                 OutlinedCard(modifier) { Column(Modifier.fillMaxSize().padding(8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
-            Button(onClick={picker.launch(null)},enabled=!busy && queue.isEmpty() && results.isEmpty(),modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { Text("Choose Folder") }
+            Button(onClick={picker.launch(null)},enabled=!busy && queue.isEmpty(),modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { Text("Choose Folder") }
             if(tree!=null) Row { TextButton(enabled=navigationAllowed && localPath.size>1,onClick={localForward.add(localPath);localPath=localPath.dropLast(1)}) { Text("← Back") }; TextButton(enabled=navigationAllowed && localForward.isNotEmpty(),onClick={localPath=localForward.removeAt(localForward.lastIndex)}) { Text("Forward →") }; Spacer(Modifier.weight(1f)); TextButton(enabled=navigationAllowed,onClick={localRefresh++}) { Text("Refresh") } }
             if(tree!=null && local.isEmpty()) Text(localStatus,style=MaterialTheme.typography.bodySmall)
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             items(localVisible,key={it.id}) { entry ->
                 Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                    if(multi) Checkbox(modifier=Modifier.semantics { contentDescription = "Select "+(if(entry.directory) "folder " else "file ")+entry.name },checked=QueueItem(entry,true) in queue,onCheckedChange={multi=true;enqueue(entry,true)},enabled=!busy && results.isEmpty() && tree!=null)
-                    BrowserActionItem(highlighted=QueueItem(entry,true) in queue,modifier=Modifier.weight(1f),onClick={if(multi || queue.isNotEmpty()) enqueue(entry,true) else if(entry.directory) { localForward.clear(); localPath=localPath+entry.id } else contextItem=QueueItem(entry,true)},onLongClick={if(multi) enqueue(entry,true) else contextItem=QueueItem(entry,true)},enabled=!busy && results.isEmpty() && (if(multi || queue.isNotEmpty()) tree!=null && queue.all { it.upload } else tree!=null)) {
+                    if(multi) Checkbox(modifier=Modifier.semantics { contentDescription = "Select "+(if(entry.directory) "folder " else "file ")+entry.name },checked=QueueItem(entry,true) in queue,onCheckedChange={multi=true;enqueue(entry,true)},enabled=!busy && tree!=null)
+                    BrowserActionItem(highlighted=QueueItem(entry,true) in queue,modifier=Modifier.weight(1f),onClick={if(multi || queue.isNotEmpty()) enqueue(entry,true) else if(entry.directory) { localForward.clear(); localPath=localPath+entry.id } else contextItem=QueueItem(entry,true)},onLongClick={if(multi) enqueue(entry,true) else contextItem=QueueItem(entry,true)},enabled=!busy && (if(multi || queue.isNotEmpty()) tree!=null && queue.all { it.upload } else tree!=null)) {
                         Row(Modifier.fillMaxWidth().heightIn(min=56.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) { BrowserFileIcon(entry.directory); Column(Modifier.weight(1f)) { Text(entry.name,maxLines=2,overflow=TextOverflow.Ellipsis); Text(if(entry.directory) "Folder" else BrowserPresentation.size(entry.size),style=MaterialTheme.typography.labelSmall) } }
                     }
                     if(!multi) TextButton(onClick={contextItem=QueueItem(entry,true)},enabled=navigationAllowed && tree!=null) { Text("⋮",modifier=Modifier.semantics { contentDescription="Actions for "+entry.name }) }
@@ -589,10 +605,10 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
             items(remoteVisible,key={it.name}) { entry ->
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 if(multi) Checkbox(modifier=Modifier.semantics { contentDescription = "Select "+(if(entry.directory) "folder " else "file ")+entry.name },checked=QueueItem(entry,false) in queue,onCheckedChange={multi=true;enqueue(entry,false)},enabled=!busy && active && loadedPath==remotePath)
-                BrowserActionItem(highlighted=QueueItem(entry,false) in queue,modifier=Modifier.weight(1f),onClick={if(multi || queue.isNotEmpty()) enqueue(entry,false) else if(entry.directory) load(FtpBrowser.childPath(remotePath,entry.name)) else contextItem=QueueItem(entry,false)},onLongClick={if(multi) enqueue(entry,false) else contextItem=QueueItem(entry,false)},enabled=!busy && results.isEmpty() && active && loadedPath==remotePath && queue.all { !it.upload }) { Row(Modifier.fillMaxWidth().heightIn(min=56.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) { BrowserFileIcon(entry.directory); Column(Modifier.weight(1f)) { Text(entry.name,maxLines=2,overflow=TextOverflow.Ellipsis); Text(if(entry.directory) "Folder" else BrowserPresentation.size(entry.size),style=MaterialTheme.typography.labelSmall) } } }
+                BrowserActionItem(highlighted=QueueItem(entry,false) in queue,modifier=Modifier.weight(1f),onClick={if(multi || queue.isNotEmpty()) enqueue(entry,false) else if(entry.directory) load(FtpBrowser.childPath(remotePath,entry.name)) else contextItem=QueueItem(entry,false)},onLongClick={if(multi) enqueue(entry,false) else contextItem=QueueItem(entry,false)},enabled=!busy && active && loadedPath==remotePath && queue.all { !it.upload }) { Row(Modifier.fillMaxWidth().heightIn(min=56.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) { BrowserFileIcon(entry.directory); Column(Modifier.weight(1f)) { Text(entry.name,maxLines=2,overflow=TextOverflow.Ellipsis); Text(if(entry.directory) "Folder" else BrowserPresentation.size(entry.size),style=MaterialTheme.typography.labelSmall) } } }
                 var menu by remember(entry) { mutableStateOf(false) }
                 if(!multi) Box {
-                    TextButton(onClick = { menu = true }, enabled = active && !busy && loadedPath == remotePath && queue.isEmpty() && results.isEmpty()) { Text("⋮",modifier=Modifier.semantics { contentDescription="Actions for "+entry.name }) }
+                    TextButton(onClick = { menu = true }, enabled = active && !busy && loadedPath == remotePath && queue.isEmpty()) { Text("⋮",modifier=Modifier.semantics { contentDescription="Actions for "+entry.name }) }
                     DropdownMenu(expanded=menu,onDismissRequest={menu=false}) {
                         DropdownMenuItem(text={Text("More actions")},onClick={menu=false;contextItem=QueueItem(entry,false)})
                         DropdownMenuItem(text={Text("Rename")},onClick={menu=false;selected=entry;newName=entry.name;operation="Rename"})
@@ -630,7 +646,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState())) {
             monitor?.let { TransferMonitorPanel(it); if(folderProgress.isNotBlank()) Text(folderProgress) }
 
-            if (batchTotal > 0 && (busy || results.isNotEmpty())) {
+            if (batchTotal > 0 && (center.running || results.isNotEmpty())) {
                 Text("Batch: ${results.size} / $batchTotal processed")
                 Text("Switch 2: "+batchPath.orEmpty())
                 Text("Phone: "+batchFolder.orEmpty(),maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -648,7 +664,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
                 }
                 if (!busy) Button(onClick = { transferBatch() }, enabled = active && tree != null && loadedPath == remotePath) { Text("Start queue") }
             }
-            if (busy && batchTotal>0 && results.size<batchTotal) OutlinedButton(onClick = { stopQueue = true; monitor?.cancel() }) { Text("Stop batch") }
+            if (center.running && batchTotal>0 && results.size<batchTotal) OutlinedButton(onClick = { stopQueue = true; monitor?.cancel() }) { Text("Stop batch") }
             results.filter { it.success }.forEach { done -> Text("Completed • "+done.item.entry.name) }
             results.filter { !it.success }.forEach { failure ->
                 Text(failure.item.entry.name + ": " + failure.message + if(failure.item.entry.directory) " • Partial folder may remain; inspect destination before retrying." else "")

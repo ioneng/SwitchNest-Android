@@ -19,7 +19,6 @@ object HotspotDiscovery {
         val base = last and (256 - size)
         return (base + 1 until base + size - 1).filter { it != last }.map { n -> ip.clone().apply { this[3] = n.toByte() } }
     }
-    fun find(iface: InterfaceAddress, active: () -> Boolean): List<String> = findEndpoints(iface, active).map { it.first }.distinct()
     fun findEndpoints(iface: InterfaceAddress, active: () -> Boolean): List<Pair<String, Int>> {
         val source = iface.address
         val network = NetworkRoutes.wifi(source)

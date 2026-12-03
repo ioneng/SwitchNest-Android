@@ -70,13 +70,13 @@ class MainActivity : ComponentActivity() {
             val appearance = remember { getSharedPreferences("appearance", Context.MODE_PRIVATE) }
             var themeMode by remember { mutableStateOf(runCatching { NestThemeMode.valueOf(appearance.getString("theme", "DARK").orEmpty()) }.getOrDefault(NestThemeMode.DARK)) }
             SwitchNestTheme(themeMode) {
-                Dashboard(service?.ui ?: if (error.isEmpty()) HotspotUi() else HotspotUi(HotspotState.ERROR, message = error), ::requestHotspot, ::stopHotspot, service?.diagnostics ?: "Not checked", service?.checking ?: false, { service?.checkNetwork() }, { ip, port -> service?.checkFtp(ip, port) }, service?.dnsStatus ?: "DNS stopped", { service?.startDns(it) }, { service?.stopDns() }, service?.detectedIp.orEmpty(), service?.hotspotIp.orEmpty(), { service?.discoverSwitch() }, { service?.detectHotspotIp() }, service?.httpStatus ?: "Local HTTP test stopped", { service?.resumeHttp() }, { service?.pauseHttp() }, themeMode, { mode -> themeMode = mode; appearance.edit().putString("theme",mode.name).apply() })
+                Dashboard(service?.ui ?: if (error.isEmpty()) HotspotUi() else HotspotUi(HotspotState.ERROR, message = error), ::requestHotspot, ::stopHotspot, service?.diagnostics ?: "Not checked", service?.checking ?: false, { service?.checkNetwork() }, { ip, port -> service?.checkFtp(ip, port) }, service?.dnsStatus ?: "DNS stopped", { service?.startDns(it) }, { service?.stopDns() }, service?.detectedEndpoint, service?.hotspotIp.orEmpty(), { service?.discoverSwitch() }, { service?.detectHotspotIp() }, service?.httpStatus ?: "Local HTTP test stopped", { service?.resumeHttp() }, { service?.pauseHttp() }, themeMode, { mode -> themeMode = mode; appearance.edit().putString("theme",mode.name).apply() })
             }
         }
     }
 }
 @Composable
-fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnostics: String, checking: Boolean, checkNetwork: () -> Unit, checkFtp: (String, Int) -> Unit, dnsStatus: String, startDns: (String) -> Unit, stopDns: () -> Unit, detectedIp: String, hotspotIp: String, discover: () -> Unit, detectHotspot: () -> Unit, httpStatus: String, startHttp: () -> Unit, stopHttp: () -> Unit, themeMode: NestThemeMode, changeTheme: (NestThemeMode) -> Unit) {
+fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnostics: String, checking: Boolean, checkNetwork: () -> Unit, checkFtp: (String, Int) -> Unit, dnsStatus: String, startDns: (String) -> Unit, stopDns: () -> Unit, detectedEndpoint: Pair<String, Int>?, hotspotIp: String, discover: () -> Unit, detectHotspot: () -> Unit, httpStatus: String, startHttp: () -> Unit, stopHttp: () -> Unit, themeMode: NestThemeMode, changeTheme: (NestThemeMode) -> Unit) {
     var ip by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("1337") }
     var reconnect by remember { mutableIntStateOf(0) }
@@ -152,7 +152,16 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
         }
     },confirmButton={TextButton(onClick={showTransferHistory=false}) { Text("Close") }},dismissButton={TextButton(enabled=!center.running,onClick={center.clear()}) { Text("Clear history") }})
     LaunchedEffect(ftpSource,external) { ip = "" }
-    LaunchedEffect(checking,detectedIp,discoveryRequested) { if(discoveryRequested && !checking) { if(diagnostics.startsWith("FTP candidates:") && detectedIp.isNotBlank()) { ip=detectedIp; reconnect++ }; discoveryRequested=false } }
+    LaunchedEffect(checking, detectedEndpoint, discoveryRequested) {
+        if (discoveryRequested && !checking) {
+            detectedEndpoint?.let { (host, number) ->
+                ip = host
+                port = number.toString()
+                reconnect++
+            }
+            discoveryRequested = false
+        }
+    }
     LaunchedEffect(hotspot.state) { if (hotspot.state == HotspotState.ACTIVE) detectHotspot() else if(!external) { ip = "" } }
     val prefs = context.getSharedPreferences("hotspot", Context.MODE_PRIVATE)
     var direct by remember { mutableStateOf(prefs.getBoolean("direct", true)) }

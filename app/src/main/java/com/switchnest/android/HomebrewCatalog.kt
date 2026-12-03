@@ -65,6 +65,22 @@ object HomebrewCatalog {
         (category == "All" || it.category == category) && listOf(it.name, it.repository, it.category).any { field -> field.contains(query.trim(), true) }
     }.sortedBy { it.name.lowercase(java.util.Locale.ROOT) }
 }
+internal data class PendingPackage(val files: StagedHomebrew, val identity: Triple<String, String, String>)
+
+internal class HomebrewStaging {
+    private val packages = mutableStateMapOf<String, PendingPackage>()
+
+    fun forRepository(repository: String?) = repository?.let { packages[it.lowercase(java.util.Locale.ROOT)] }
+
+    fun stage(files: StagedHomebrew, identity: Triple<String, String, String>) {
+        packages[identity.first.lowercase(java.util.Locale.ROOT)] = PendingPackage(files, identity)
+    }
+
+    fun clear(repository: String) {
+        packages.remove(repository.lowercase(java.util.Locale.ROOT))
+    }
+}
+
 @Composable
 fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: Boolean) {
     val context = LocalContext.current
@@ -80,10 +96,12 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
     var selectedAsset by remember { mutableStateOf<ReleaseAsset?>(null) }
     var confirmedAsset by remember { mutableStateOf<String?>(null) }
     var download by remember { mutableStateOf<DownloadProgress?>(null) }
-    var staged by remember { mutableStateOf<StagedHomebrew?>(null) }
+    val staging = remember { HomebrewStaging() }
+    val pendingPackage = staging.forRepository(releaseEntry?.repository)
+    val staged = pendingPackage?.files
+    val stagedIdentity = pendingPackage?.identity
     val receiptStore = remember { InstalledHomebrew(context) }
     var receipts by remember { mutableStateOf(runCatching { receiptStore.records() }.getOrDefault(emptyList())) }
-    var stagedIdentity by remember { mutableStateOf<Triple<String,String,String>?>(null) }
     var confirmRemoval by remember { mutableStateOf<InstallReceipt?>(null) }
     var showRecovery by remember { mutableStateOf(false) }
     var backups by remember { mutableStateOf<List<RecoveryBackup>>(emptyList()) }
@@ -111,7 +129,7 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
             kotlinx.coroutines.delay(250)
         }
     }
-    var downloadMessage by remember { mutableStateOf("") }
+    var downloadMessage by remember(releaseEntry?.repository) { mutableStateOf("") }
     var transferred by remember { mutableLongStateOf(0L) }
     var elapsed by remember { mutableLongStateOf(1L) }
     var stageLabel by remember { mutableStateOf("") }
@@ -149,7 +167,7 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
                     }
                 } }
             }
-            result.onSuccess { if(zipOnly) downloadMessage="Saved to Downloads/SwitchNest" else { staged = it; stagedIdentity = identity; downloadMessage = "Staged " + it.files + " files"; if(active && sourceIp.isNotBlank() && targetIp.isNotBlank() && port in 1..65535) confirmInstall=true } }.onFailure { downloadMessage = it.message ?: "Download failed" }
+            result.onSuccess { if(zipOnly) downloadMessage="Saved to Downloads/SwitchNest" else { staging.stage(it, identity); downloadMessage = "Staged " + it.files + " files"; if(active && sourceIp.isNotBlank() && targetIp.isNotBlank() && port in 1..65535) confirmInstall=true } }.onFailure { downloadMessage = it.message ?: "Download failed" }
             download = null
         }
     }
@@ -157,7 +175,7 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
         val item = staged ?: return
         if (!active || install != null || download != null) return
         val identity = stagedIdentity ?: return
-        val displayName = releaseEntry?.takeIf { it.repository.equals(identity.first,true) }?.name ?: identity.first.substringAfterLast("/")
+        val displayName = releaseEntry?.takeIf { it.repository.equals(identity.first,true) }?.name ?: return
         val previous = receipts.lastOrNull { it.repo.equals(identity.first,true) && it.target == "$targetIp:$port" }
         val task = InstallProgress()
         val token = connectionToken
@@ -169,18 +187,22 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
             val result = withContext(Dispatchers.IO) { runCatching {
                 val files = HomebrewInstall.plan(item.directory).map { InstalledFile(it.second,it.first.length(),HomebrewBackup.hash(it.first)) }
                 val next = InstallReceipt(identity.first,identity.second,identity.third,"$targetIp:$port",System.currentTimeMillis(),files)
-                if (update) HomebrewUpdate.update(java.io.File(context.filesDir,"homebrew-backups"),item.directory,requireNotNull(previous).also { check(!it.removed) { "Installation was removed" } },next,sourceIp,targetIp,port,task,{ currentConnection == token }) { receiptStore.add(next) }
+                val summary = if (update) HomebrewUpdate.update(java.io.File(context.filesDir,"homebrew-backups"),item.directory,requireNotNull(previous).also { check(!it.removed) { "Installation was removed" } },next,sourceIp,targetIp,port,task,{ currentConnection == token }) { receiptStore.add(next) }
                 else {
                     val count = HomebrewInstall.install(item.directory, sourceIp, targetIp, port, task) { currentConnection == token }
                     receiptStore.add(next)
                     "Installed $count files. Size verified; launch compatibility not verified."
                 }
+                val cleared = runCatching { item.directory.parentFile?.deleteRecursively() == true }.getOrDefault(false)
+                if (cleared) summary else "$summary Temporary files could not be cleared from the phone."
             } }
             receipts = runCatching { receiptStore.records() }.getOrDefault(receipts)
             installedCount = task.completed.get()
             downloadMessage = result.fold({ it }, { "Installation stopped after ${task.completed.get()} files: " + (it.message ?: "FTP error") + ". Completed files remain on Switch." })
             install = null
             if(result.isSuccess) {
+                staging.clear(identity.first)
+                downloadMessage = ""
                 installationSuccess = displayName to result.getOrThrow()
                 releaseEntry = null
                 selectedAsset = null
@@ -386,7 +408,7 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
                     Text(item.sha256)
                     TextButton(onClick = {
                         val removed = item.directory.parentFile?.deleteRecursively() == true
-                        if (removed) { staged = null; stagedIdentity = null; downloadMessage = "Staging cleared" } else downloadMessage = "Unable to clear staging"
+                        if (removed) { staging.clear(entry.repository); downloadMessage = "Staging cleared" } else downloadMessage = "Unable to clear staging"
                     }, enabled = install == null) { Text("Clear staged files") }
                 }
                 if (releaseError.isNotEmpty()) Text(releaseError + if (release != null) " • Showing cached metadata" else "")

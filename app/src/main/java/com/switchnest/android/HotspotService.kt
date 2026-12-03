@@ -28,7 +28,7 @@ class HotspotService : Service() {
             val oldIp = hotspotIp
             detectHotspotIp()
             if (oldIp != hotspotIp) {
-                detectedIp = ""
+                detectedEndpoint = null
                 stopHttp()
                 stopDns()
             }
@@ -147,7 +147,7 @@ class HotspotService : Service() {
     }
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     @Volatile private var generation = 0
-    var detectedIp by mutableStateOf("")
+    var detectedEndpoint by mutableStateOf<Pair<String, Int>?>(null)
         private set
     var hotspotIp by mutableStateOf("")
         private set
@@ -155,14 +155,15 @@ class HotspotService : Service() {
         if (checking || ui.state != HotspotState.ACTIVE) return
         checking = true
         val token = generation
+        detectedEndpoint = null
         diagnostics = "Searching hotspot for FTP servers..."
         Thread {
-            val result = runCatching { HotspotDiscovery.find(candidates().singleOrNull() ?: error("Unique hotspot interface not identified")) { token == generation } }
+            val result = runCatching { HotspotDiscovery.findEndpoints(candidates().singleOrNull() ?: error("Unique hotspot interface not identified")) { token == generation } }
             ticker.post {
                 if (token == generation && !destroyed) {
                     val found = result.getOrDefault(emptyList())
-                    detectedIp = found.singleOrNull().orEmpty()
-                    diagnostics = result.fold({ if (it.isEmpty()) "No FTP server found" else "FTP candidates: ${it.joinToString()} (identity unverified)" }, { it.message ?: "Discovery failed" })
+                    detectedEndpoint = found.singleOrNull()
+                    diagnostics = result.fold({ if (it.isEmpty()) "No FTP server found" else "FTP candidates: ${it.joinToString { (host, port) -> "$host:$port" }} (identity unverified)" }, { it.message ?: "Discovery failed" })
                     checking = false
                 }
             }
@@ -382,7 +383,7 @@ class HotspotService : Service() {
         stopHttp()
         stopDns()
         directInterface = null
-        detectedIp = ""
+        detectedEndpoint = null
         hotspotIp = ""
         checking = false
         diagnostics = "Not checked"
