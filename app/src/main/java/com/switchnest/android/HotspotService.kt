@@ -8,6 +8,19 @@ import android.os.*
 import java.net.*
 import androidx.compose.runtime.*
 
+internal enum class WifiDirectBand(val label: String, val platformBand: Int) {
+    TWO_GHZ("2.4 GHz", WifiP2pConfig.GROUP_OWNER_BAND_2GHZ),
+    AUTO("Auto", WifiP2pConfig.GROUP_OWNER_BAND_AUTO),
+    FIVE_GHZ("5 GHz", WifiP2pConfig.GROUP_OWNER_BAND_5GHZ);
+
+    fun acceptsFrequency(mhz: Int): Boolean = this != FIVE_GHZ || mhz in 4900 until 5900
+
+    companion object {
+        const val PREF_KEY = "wifi_direct_band"
+        fun fromPreference(value: String?): WifiDirectBand = entries.firstOrNull { it.name == value } ?: TWO_GHZ
+    }
+}
+
 class HotspotService : Service() {
     companion object {
         var instance by mutableStateOf<HotspotService?>(null)
@@ -86,11 +99,15 @@ class HotspotService : Service() {
         ui = HotspotUi(HotspotState.ERROR, message = "Wi-Fi Direct permission unavailable")
     }
     @android.annotation.SuppressLint("MissingPermission")
-    private fun startDirect(token: Int, attempt: Int = 0) {
+    private fun startDirect(token: Int, band: WifiDirectBand, attempt: Int = 0) {
         if (!hasDirectPermission()) { directPermissionError(); return }
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         if (!wifi.isWifiEnabled) { ui = HotspotUi(HotspotState.ERROR, message = "Enable Wi-Fi on your phone, then retry. Mobile data may remain enabled for client isolation testing."); return }
         if (!packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_DIRECT)) { ui = HotspotUi(HotspotState.ERROR, message = "Wi-Fi Direct unsupported; select AndroidShare"); return }
+        if (band == WifiDirectBand.FIVE_GHZ && !wifi.is5GHzBandSupported) {
+            ui = HotspotUi(HotspotState.ERROR, message = "This phone does not support 5 GHz Wi-Fi. Choose Auto or 2.4 GHz.")
+            return
+        }
         val prefs = getSharedPreferences("hotspot", MODE_PRIVATE)
         val name = prefs.getString("ssid", "DIRECT-SN-SwitchNest")!!
         val password = prefs.getString("password", "")!!
@@ -100,7 +117,7 @@ class HotspotService : Service() {
         val ch = manager.initialize(this, mainLooper, null) ?: error("Wi-Fi Direct unavailable")
         p2p = manager
         channel = ch
-        val config = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(password).setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ).build()
+        val config = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(password).setGroupOperatingBand(band.platformBand).build()
         try { manager.requestGroupInfo(ch) { existing ->
             if (token != generation) return@requestGroupInfo
             if (existing != null) { ui = HotspotUi(HotspotState.ERROR, message = "Existing Wi-Fi Direct group; disconnect it first"); return@requestGroupInfo }
@@ -110,26 +127,29 @@ class HotspotService : Service() {
                     if (token != generation) return
                     if (reason == WifiP2pManager.BUSY && attempt < 2) {
                         ui = HotspotUi(HotspotState.STARTING, message = "Wi-Fi Direct busy; retry ${attempt + 1}/2")
-                        ticker.postDelayed({ if (token == generation && !destroyed) startDirect(token, attempt + 1) }, 2000L * (attempt + 1))
+                        ticker.postDelayed({ if (token == generation && !destroyed) startDirect(token, band, attempt + 1) }, 2000L * (attempt + 1))
                     } else {
                         val detail = when (reason) {
                             WifiP2pManager.BUSY -> "Wi-Fi Direct busy; enable Wi-Fi, disable mobile hotspot and retry"
                             WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported; select AndroidShare"
                             else -> "Wi-Fi Direct failed: $reason"
                         }
-                        ui = HotspotUi(HotspotState.ERROR, message = detail)
+                        val message = if (band == WifiDirectBand.FIVE_GHZ)
+                            "Could not start Wi-Fi Direct on 5 GHz. $detail. Try Auto or 2.4 GHz."
+                        else detail
+                        ui = HotspotUi(HotspotState.ERROR, message = message)
                     }
                 }
                 override fun onSuccess() {
                     if (token != generation) return
                     ownsGroup = true
-                    pollDirect(token, 12)
+                    pollDirect(token, band, 12)
                 }
             }) } catch (e: SecurityException) { directPermissionError() }
         } } catch (e: SecurityException) { directPermissionError() }
     }
     @android.annotation.SuppressLint("MissingPermission")
-    private fun pollDirect(token: Int, remaining: Int) {
+    private fun pollDirect(token: Int, band: WifiDirectBand, remaining: Int) {
         if (token != generation) return
         val manager = p2p ?: return
         val ch = channel ?: return
@@ -137,11 +157,18 @@ class HotspotService : Service() {
         try { manager.requestGroupInfo(ch) { group ->
             if (token != generation) return@requestGroupInfo
             if (group != null && group.isGroupOwner) {
+                val frequency = group.frequency
+                if (!band.acceptsFrequency(frequency)) {
+                    stopHotspot()
+                    ui = HotspotUi(HotspotState.ERROR, message = "Could not confirm a 5 GHz Wi-Fi Direct group. Try Auto or 2.4 GHz.")
+                    return@requestGroupInfo
+                }
                 directInterface = group.`interface`
-                ui = HotspotUi(HotspotState.ACTIVE, group.networkName.orEmpty(), group.passphrase.orEmpty(), "Wi-Fi Direct active; client internet isolation unverified")
+                ui = HotspotUi(HotspotState.ACTIVE, group.networkName.orEmpty(), group.passphrase.orEmpty(),
+                    "Wi-Fi Direct active; client internet isolation unverified", frequency.takeIf { it > 0 })
                 retryDetection(token, 10)
                 beginHealth()
-            } else if (remaining > 0) ticker.postDelayed({ pollDirect(token, remaining - 1) }, 500)
+            } else if (remaining > 0) ticker.postDelayed({ pollDirect(token, band, remaining - 1) }, 500)
             else { stopHotspot(); ui = HotspotUi(HotspotState.ERROR, message = "Wi-Fi Direct group not ready") }
         } } catch (e: SecurityException) { directPermissionError() }
     }
@@ -342,7 +369,11 @@ class HotspotService : Service() {
         val token = ++generation
         ui = HotspotUi(HotspotState.STARTING, message = "Starting local-only hotspot")
         try {
-            if (direct) { startDirect(token); return }
+            if (direct) {
+                val band = WifiDirectBand.fromPreference(getSharedPreferences("hotspot", MODE_PRIVATE).getString(WifiDirectBand.PREF_KEY, null))
+                startDirect(token, band)
+                return
+            }
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             wifi.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
                 override fun onStarted(value: WifiManager.LocalOnlyHotspotReservation) {

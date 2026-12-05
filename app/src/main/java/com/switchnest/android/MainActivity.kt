@@ -39,7 +39,7 @@ object Foundation {
     const val connectionStatus = "Not connected"
 }
 enum class HotspotState { OFF, STARTING, ACTIVE, ERROR }
-data class HotspotUi(val state: HotspotState = HotspotState.OFF, val ssid: String = "", val password: String = "", val message: String = "Hotspot stopped")
+data class HotspotUi(val state: HotspotState = HotspotState.OFF, val ssid: String = "", val password: String = "", val message: String = "Hotspot stopped", val frequencyMhz: Int? = null)
 
 class MainActivity : ComponentActivity() {
     private val permission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
@@ -185,6 +185,11 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     var direct by remember { mutableStateOf(prefs.getBoolean("direct", true)) }
     var ssid by remember { mutableStateOf(prefs.getString("ssid", "DIRECT-SN-SwitchNest").orEmpty()) }
     var password by remember { mutableStateOf(prefs.getString("password", "").orEmpty()) }
+    var directBand by remember { mutableStateOf(WifiDirectBand.fromPreference(prefs.getString(WifiDirectBand.PREF_KEY, null))) }
+    fun saveHotspotSettings() {
+        prefs.edit().putBoolean("direct", direct).putString("ssid", ssid).putString("password", password)
+            .putString(WifiDirectBand.PREF_KEY, directBand.name).apply()
+    }
     val editable = hotspot.state == HotspotState.OFF || hotspot.state == HotspotState.ERROR
     val valid = !direct || (ssid.matches(Regex("DIRECT-[A-Za-z0-9]{2}-.+")) && ssid.toByteArray().size <= 32 && password.length in 8..63 && password.all { it.code in 32..126 })
     var tab by rememberSaveable { mutableStateOf(0) }
@@ -198,9 +203,9 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     var helpSettings by rememberSaveable { mutableStateOf(false) }
     var aboutSettings by rememberSaveable { mutableStateOf(false) }
     var resetSettings by rememberSaveable { mutableStateOf(false) }
-    if(resetSettings) AlertDialog(onDismissRequest={resetSettings=false},title={Text("Reset settings?")},text={Text("Restore the default hotspot mode, Wi-Fi name and theme. The hotspot password will need to be configured again. Saved files, homebrew and FTP bookmarks will not be removed.")},confirmButton={TextButton(enabled=editable,onClick={
-        prefs.edit().remove("direct").remove("ssid").remove("password").apply()
-        direct=true;ssid="DIRECT-SN-SwitchNest";password="";ip="";port="1337";fillAddress("",1337);changeTheme(NestThemeMode.DARK);resetSettings=false
+    if(resetSettings) AlertDialog(onDismissRequest={resetSettings=false},title={Text("Reset settings?")},text={Text("Restore the default hotspot mode, Wi-Fi band, Wi-Fi name and theme. The hotspot password will need to be configured again. Saved files, homebrew and FTP bookmarks will not be removed.")},confirmButton={TextButton(enabled=editable,onClick={
+        prefs.edit().remove("direct").remove("ssid").remove("password").remove(WifiDirectBand.PREF_KEY).apply()
+        direct=true;directBand=WifiDirectBand.TWO_GHZ;ssid="DIRECT-SN-SwitchNest";password="";ip="";port="1337";fillAddress("",1337);changeTheme(NestThemeMode.DARK);resetSettings=false
     }) { Text("Reset") }},dismissButton={TextButton(onClick={resetSettings=false}) { Text("Cancel") }})
     if(setup) AlertDialog(onDismissRequest={setup=false},title={Text("Set up your hotspot")},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -209,7 +214,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
             OutlinedTextField(value=password,onValueChange={password=it},label={Text("Password (8–63 characters)")},singleLine=true,visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
             Text("Verify internet isolation before connecting your console.")
         }
-    },confirmButton={TextButton(enabled=valid && editable,onClick={prefs.edit().putBoolean("direct",direct).putString("ssid",ssid).putString("password",password).apply();setup=false;start()}) { Text("Save and start") }},dismissButton={TextButton(onClick={setup=false}) { Text("Cancel") }})
+    },confirmButton={TextButton(enabled=valid && editable,onClick={saveHotspotSettings();setup=false;start()}) { Text("Save and start") }},dismissButton={TextButton(onClick={setup=false}) { Text("Cancel") }})
 
     val haptics=androidx.compose.ui.platform.LocalHapticFeedback.current
     Scaffold(bottomBar = {
@@ -254,10 +259,12 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                         OutlinedButton(onClick={showCredentials=!showCredentials},modifier=Modifier.fillMaxWidth()) { Text(if(showCredentials) "Hide Wi-Fi details" else "Show Wi-Fi details") }
                         if(showCredentials) WifiCredentials(hotspot.ssid,hotspot.password)
                     }
+                    hotspot.frequencyMhz?.let { Text("Wi-Fi Direct frequency: $it MHz", style = MaterialTheme.typography.bodySmall) }
+                    if(hotspot.state==HotspotState.ERROR) Text(hotspot.message, style = MaterialTheme.typography.bodySmall)
                     if(hotspot.state==HotspotState.STARTING) LinearProgressIndicator(Modifier.fillMaxWidth())
                     Button(modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),onClick={
                         haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                        if(!editable) stop() else if(!valid) setup=true else { prefs.edit().putBoolean("direct",direct).putString("ssid",ssid).putString("password",password).apply();start() }
+                        if(!editable) stop() else if(!valid) setup=true else { saveHotspotSettings();start() }
                     }) { Text(if(editable) "Start Hotspot" else "Stop Hotspot") }
                     if(hotspot.state==HotspotState.ERROR) TextButton(onClick={tab=3;advanced=true}) { Text("Troubleshoot connection") }
                     Text("Verify internet isolation before connecting your console.",style=MaterialTheme.typography.bodySmall)
@@ -359,16 +366,22 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                     }
                 }
             }
-            SettingsSection("Hotspot configuration",if(direct) "Wi-Fi Direct" else "AndroidShare",hotspotSettings,{hotspotSettings=!hotspotSettings}) {
+            SettingsSection("Hotspot configuration",if(direct) "Wi-Fi Direct • ${directBand.label}" else "AndroidShare",hotspotSettings,{hotspotSettings=!hotspotSettings}) {
                 if(editable) {
                     Row(verticalAlignment=Alignment.CenterVertically) { RadioButton(selected=direct,onClick={direct=true});Text("Wi-Fi Direct (preferred)") }
                     Row(verticalAlignment=Alignment.CenterVertically) { RadioButton(selected=!direct,onClick={direct=false});Text("AndroidShare (fallback)") }
                     if(direct) {
+                        Text("Wi-Fi band", style = MaterialTheme.typography.titleSmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WifiDirectBand.entries.forEach { band ->
+                                FilterChip(selected = directBand == band, onClick = { directBand = band }, label = { Text(band.label) })
+                            }
+                        }
                         OutlinedTextField(value=ssid,onValueChange={ssid=it},label={Text("Wi-Fi name")},singleLine=true,modifier=Modifier.fillMaxWidth())
                         OutlinedTextField(value=password,onValueChange={password=it},label={Text("Password (8–63 ASCII characters)")},singleLine=true,modifier=Modifier.fillMaxWidth(),visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
                         if(!valid) Text("Use DIRECT-XX-… for the name and a valid password.",style=MaterialTheme.typography.bodySmall)
                     }
-                    Button(enabled=valid,onClick={prefs.edit().putBoolean("direct",direct).putString("ssid",ssid).putString("password",password).apply();hotspotSettings=false}) { Text("Save hotspot settings") }
+                    Button(enabled=valid,onClick={saveHotspotSettings();hotspotSettings=false}) { Text("Save hotspot settings") }
                 } else Text("Stop the hotspot to change its configuration.")
             }
             Text("Connection and support",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)
