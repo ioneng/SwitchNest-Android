@@ -16,6 +16,14 @@ class BrowserPresentationTest {
         assertEquals("1.0 MiB", BrowserPresentation.size(1048576))
         assertEquals("Unknown size", BrowserPresentation.size(-1))
     }
+    @Test fun metadataShowsSizeAndUsesOnlyProvidedModifiedTime() {
+        assertEquals("0 B • Modified time unavailable", BrowserPresentation.metadata(BrowserEntry("empty", false, 0)))
+        val millis = 1764547200000L
+        val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.MEDIUM)
+            .format(java.util.Date(millis))
+        assertEquals("1.0 KiB • $date", BrowserPresentation.metadata(BrowserEntry("app", false, 1024, modifiedMillis = millis)))
+        assertEquals("Folder • $date", BrowserPresentation.metadata(BrowserEntry("apps", true, 0, modifiedMillis = millis)))
+    }
     @Test fun unsafeNames() {
         assertFalse(FtpBrowser.validName(".."))
         assertFalse(FtpBrowser.validName("a/b"))

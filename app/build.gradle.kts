@@ -52,7 +52,7 @@ val generateSwitchNestIcons = tasks.register("generateSwitchNestIcons") {
 android {
  namespace = "com.switchnest.android"
  compileSdk = 35
- defaultConfig { applicationId = "com.switchnest.android"; minSdk = 29; targetSdk = 35; versionCode = 1035; versionName = "1.0.0-Beta-stable"; buildConfigField("String", "GIT_COMMIT", "\"${System.getenv("GITHUB_SHA")?.take(7) ?: "local"}\"") }
+ defaultConfig { applicationId = "com.switchnest.android"; minSdk = 29; targetSdk = 35; versionCode = 1036; versionName = "1.0.0-Beta-stable"; buildConfigField("String", "GIT_COMMIT", "\"${System.getenv("GITHUB_SHA")?.take(7) ?: "local"}\"") }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
  kotlinOptions { jvmTarget = "17" }
  buildFeatures { compose = true; buildConfig = true }
