@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.CornerRadius
@@ -22,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
@@ -36,7 +38,7 @@ import kotlinx.coroutines.launch
 data class BrowserEntry(val name: String, val directory: Boolean, val size: Long, val id: String = "")
 
 data class QueueItem(val entry: BrowserEntry, val upload: Boolean)
-data class QueueResult(val item: QueueItem, val success: Boolean, val message: String)
+data class QueueResult(val item: QueueItem, val success: Boolean, val message: String, val skipped: Boolean = false)
 
 class TransferMonitor(val name: String, val total: Long, val upload: Boolean, private val parent: TransferMonitor? = null) {
     val bytes = java.util.concurrent.atomic.AtomicLong(0)
@@ -163,17 +165,20 @@ object FtpBrowser {
         }
     }
 
-    fun upload(source: InetAddress, target: InetAddress, port: Int, path: String, name: String, input: java.io.InputStream, monitor: TransferMonitor) = session(source, target, port) { client ->
+    fun upload(source: InetAddress, target: InetAddress, port: Int, path: String, name: String, input: java.io.InputStream, monitor: TransferMonitor, conflicts: TransferConflicts = TransferConflicts()) = session(source, target, port) { client ->
         require(validName(name) && validPath(path))
-        val finalPath = path.trimEnd('/') + "/" + name
-        fun ensureAbsent(): Array<FTPFile> {
+        val finalPath = childPath(path, name)
+        fun listDestination(): Array<FTPFile> {
             val files = client.listFiles(path)
             check(client.replyCode in 200..299) { "Cannot verify destination" }
-            check(files.none { it.name.equals(name, ignoreCase = true) }) { "Destination already exists; overwrite disabled" }
             return files
         }
+        val choice = conflicts.forItem(finalPath)
+        fun matchingFile(files: Array<FTPFile>) =
+            destinationMatch(name, false, files.asList(), choice, FTPFile::getName, FTPFile::isFile)
         monitor.check()
-        val entries = ensureAbsent()
+        val entries = listDestination()
+        matchingFile(entries)
         if (isCivappInbox(path, name, entries)) {
             // STOR submits the installation. The inbox consumes the package on success.
             monitor.finalizeTransfer()
@@ -192,7 +197,7 @@ object FtpBrowser {
             val sent = monitor.bytes.get()
             check(TransferIntegrity.matches(monitor.total, sent)) { "Source size changed during upload" }
             val sizeReply = client.getSize(temp)
-            val directory = ensureAbsent()
+            val directory = listDestination()
             verifyUploadedSize(sent, sizeReply, directory, tempName) {
                 var received = 0L
                 val stream = client.retrieveFileStream(temp) ?: error("Cannot read back upload: FTP ${client.replyCode}")
@@ -207,12 +212,25 @@ object FtpBrowser {
                     }
                 }
                 check(client.completePendingCommand()) { "Upload readback failed: FTP ${client.replyCode}" }
-                ensureAbsent()
                 received
             }
+            val existing = matchingFile(listDestination())
             monitor.finalizeTransfer()
-            check(client.rename(temp, finalPath)) { "Cannot finalize upload" }
-            completed = true
+            fun publish(targetPath: String) {
+                check(client.rename(temp, targetPath)) { "Cannot finalize upload: FTP ${client.replyCode}" }
+                completed = true
+            }
+            if (existing == null) publish(finalPath)
+            else {
+                val original = childPath(path, existing.name)
+                val backup = childPath(path, "switchnest-" + java.util.UUID.randomUUID() + ".bak")
+                replaceStagedFile(backup,
+                    park = { check(client.rename(original, backup)) { "Cannot move existing file aside: $original" } },
+                    publish = { publish(original) },
+                    restore = { listDestination().none { it.name.equals(existing.name, true) } && client.rename(backup, original) },
+                    discard = { client.deleteFile(backup) }
+                )
+            }
         } finally { if (!completed) { runCatching { client.disconnect() }; runCatching { session(source, target, port) { cleanup -> cleanup.deleteFile(temp) } } } }
     }
     fun download(source: InetAddress, target: InetAddress, port: Int, path: String, output: java.io.OutputStream, monitor: TransferMonitor) = session(source, target, port) { client ->
@@ -320,6 +338,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     var batchStarted by remember { mutableLongStateOf(0L) }
     val batchHistory=center.history
     val endpointKey="$sourceIp:$targetIp:$port"
+    var conflictPrompt by remember { mutableStateOf<Pair<String, kotlinx.coroutines.CompletableDeferred<Pair<TransferChoice, Boolean>>>?>(null) }
     fun transferBatch(destination:String?=null, sourceTree:Uri?=tree, phoneFolder:String?=localPath.lastOrNull()) {
         if (!active || busy || center.running || queue.isEmpty() || queue.any { it.upload != queue.first().upload } || (destination==null && loadedPath != remotePath)) return
         val root = sourceTree ?: return
@@ -337,6 +356,16 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         centerToken=center.begin(queueDirectionUpload,batchTotal)
         val token=centerToken
         scope.launch {
+          val batchJob = coroutineContext[kotlinx.coroutines.Job]
+          val conflicts = TransferConflicts { path ->
+              kotlinx.coroutines.runBlocking {
+                  withContext(Dispatchers.Main) {
+                      val decision = kotlinx.coroutines.CompletableDeferred<Pair<TransferChoice, Boolean>>(batchJob)
+                      conflictPrompt = path to decision
+                      try { decision.await() } finally { conflictPrompt = null }
+                  }
+              }
+          }
           while (queue.isNotEmpty() && !stopQueue) {
             val item = queue.removeAt(0)
             val (entry, upload) = item
@@ -347,50 +376,69 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
                 val (source, target) = endpoints()
                 val resolver = context.contentResolver
                 if(entry.directory) {
-                    FolderTransfer.transfer(resolver,root,folder,source,target,port,path,entry,upload,task) { done,total,bytes,size ->
+                    FolderTransfer.transfer(resolver,root,folder,source,target,port,path,entry,upload,task,conflicts) { done,total,bytes,size ->
                         folderProgress = "$done / $total entries • "+BrowserPresentation.size(bytes)+" / "+BrowserPresentation.size(size)
                     }
                 } else if (upload) {
                     val uri = DocumentsContract.buildDocumentUriUsingTree(root, entry.id)
-                    resolver.openInputStream(uri)?.use { FtpBrowser.upload(source, target, port, path, entry.name, it, task) } ?: error("Cannot open source")
+                    resolver.openInputStream(uri)?.use { FtpBrowser.upload(source, target, port, path, entry.name, it, task, conflicts) } ?: error("Cannot open source")
+                    0
                 } else {
-                    require(FtpBrowser.validName(entry.name))
-                    val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, folder)
-                    val exists = resolver.query(children, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { cursor ->
-                        var found = false
-                        while (cursor.moveToNext()) if (cursor.getString(0).equals(entry.name, ignoreCase = true)) found = true
-                        found
-                    } ?: error("Cannot verify destination")
-                    check(!exists) { "Destination already exists; overwrite disabled" }
-                    val parent = DocumentsContract.buildDocumentUriUsingTree(root, folder)
-                    val temp = DocumentsContract.createDocument(resolver, parent, "application/octet-stream", "switchnest-" + java.util.UUID.randomUUID() + ".part") ?: error("Cannot create temporary file")
-                    var done = false
-                    try {
-                        resolver.openOutputStream(temp, "w")?.use { FtpBrowser.download(source, target, port, path.trimEnd('/') + "/" + entry.name, it, task) } ?: error("Cannot open destination")
-                        task.finalizeTransfer()
-                        val collision = resolver.query(children, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { cursor ->
-                            var found=false
-                            while(cursor.moveToNext()) if(cursor.getString(0).equals(entry.name,true)) found=true
-                            found
-                        } ?: error("Cannot verify destination")
-                        check(!collision) { "Destination already exists; overwrite disabled" }
-                        check(DocumentsContract.renameDocument(resolver, temp, entry.name) != null) { "Cannot finalize download" }
-                        done = true
-                    } finally { if (!done) runCatching { DocumentsContract.deleteDocument(resolver, temp) } }
+                    FolderTransfer.downloadFile(resolver, root, folder, source, target, port, path, entry, task, conflicts)
+                    0
                 }
             } }
             if(result.isSuccess && !entry.directory && entry.size>=0 && Long.MAX_VALUE-completedBytes>=entry.size) completedBytes+=entry.size
             monitor = null
             folderProgress = ""
-            results.add(QueueResult(item, result.isSuccess, if (result.isSuccess) "Completed" else if (task.cancelled) "Cancelled" else result.exceptionOrNull()?.message ?: "Failed"))
+            val cancelled = task.cancelled || result.exceptionOrNull() is TransferCancelled
+            val skipped = result.exceptionOrNull() is ExistingItemSkipped
+            val detail = result.fold(
+                { if (it == 0) "Completed" else "Completed ($it existing items skipped)" },
+                { if (cancelled) "Cancelled" else it.message ?: "Failed" }
+            )
+            results.add(QueueResult(item, result.isSuccess, detail, skipped))
             center.progress(token,results.size)
-            if (task.cancelled) stopQueue = true
+            if (cancelled) stopQueue = true
           }
           if(queue.isNotEmpty()) { queue.forEach { results.add(QueueResult(it,false,"Not transferred")) };queue.clear() }
-          center.finish(token,results.count { it.success },results.count { !it.success })
+          center.finish(token,results.count { it.success },results.count { !it.success && !it.skipped }, skipped = results.count { it.skipped })
           busy = false
           if(queueDirectionUpload) { if(path==remotePath) load(remotePath) } else { if(root==tree && folder==localPath.lastOrNull()) localRefresh++ }
         }
+    }
+    var showQueue by remember { mutableStateOf(false) }
+    conflictPrompt?.let { (path, decision) ->
+        var applyToRemaining by remember(decision) { mutableStateOf(false) }
+        fun choose(choice: TransferChoice) { decision.complete(choice to applyToRemaining) }
+        AlertDialog(
+            onDismissRequest = { choose(TransferChoice.CANCEL) },
+            title = { Text("Destination already exists") },
+            text = {
+                Column {
+                    Text(path)
+                    Text("Overwrite replaces the matching file or merges the matching folder.")
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                            value = applyToRemaining, role = Role.Checkbox,
+                            onValueChange = { applyToRemaining = it }
+                        ),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Checkbox(checked = applyToRemaining, onCheckedChange = null)
+                        Text("Apply to remaining conflicts")
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { choose(TransferChoice.OVERWRITE) }) { Text("Overwrite") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { choose(TransferChoice.CANCEL) }) { Text("Cancel") }
+                    TextButton(onClick = { choose(TransferChoice.SKIP) }) { Text("Skip") }
+                }
+            }
+        )
     }
     var deleteBatch by remember { mutableStateOf(false) }
     if(deleteBatch) AlertDialog(onDismissRequest={deleteBatch=false},title={Text("Delete ${queue.size} selected items?")},text={Text("Permanently delete selected items? Only empty remote folders can be deleted. Failed items remain selected.")},confirmButton={TextButton(enabled=!busy,onClick={
@@ -441,9 +489,8 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         }, confirmButton = { TextButton(onClick = { manage() }, enabled = !busy && (operation == "Delete" || FtpBrowser.validName(newName))) { Text(if(operation=="Delete") "Delete" else "Confirm",color=if(operation=="Delete") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) } }, dismissButton = { TextButton(onClick = { operation = "" }) { Text("Cancel") } })
     }
     pending?.let { (entry, upload) ->
-        AlertDialog(onDismissRequest = { pending = null }, title = { Text(if (upload) "Upload file?" else "Download file?") }, text = { Text(entry.name + "\nExisting files will not be intentionally overwritten.") }, confirmButton = { TextButton(onClick = { pending = null; queue.clear(); queue.add(QueueItem(entry, upload)); transferBatch() }) { Text("Transfer") } }, dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } })
+        AlertDialog(onDismissRequest = { pending = null }, title = { Text(if (upload) "Upload file?" else "Download file?") }, text = { Text(entry.name + "\nYou’ll be asked what to do if a destination item already exists.") }, confirmButton = { TextButton(onClick = { pending = null; queue.clear(); queue.add(QueueItem(entry, upload)); transferBatch() }) { Text("Transfer") } }, dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } })
     }
-    var showQueue by remember { mutableStateOf(false) }
     LaunchedEffect(center.openRequest) { if(center.openRequest>0 && center.running) showQueue=true }
     var downloadItems by remember { mutableStateOf(emptyList<BrowserEntry>()) }
     var downloadSource by remember { mutableStateOf("/") }
@@ -670,7 +717,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
             }
         }
     }
-    if(showQueue) AlertDialog(onDismissRequest={showQueue=false},title={Text("Transfer Center")},text={
+    if(showQueue && conflictPrompt == null) AlertDialog(onDismissRequest={showQueue=false},title={Text("Transfer Center")},text={
         Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState())) {
             monitor?.let { TransferMonitorPanel(it); if(folderProgress.isNotBlank()) Text(folderProgress) }
 
@@ -680,7 +727,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
                 Text("Phone: "+batchFolder.orEmpty(),maxLines=2,overflow=TextOverflow.Ellipsis)
                 BatchByteProgress(batchBytes,completedBytes,monitor,batchStarted,busy && monitor!=null)
                 LinearProgressIndicator(progress = { (results.size.toFloat() / batchTotal).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                Text("${results.count { it.success }} completed • ${results.count { !it.success }} failed/cancelled")
+                Text("${results.count { it.success }} completed • ${results.count { !it.success && !it.skipped }} failed/cancelled • ${results.count { it.skipped }} skipped")
             }
             if (queue.isNotEmpty()) {
                 Text("Pending transfers: ${queue.size}")
@@ -693,9 +740,9 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
                 if (!busy) Button(onClick = { transferBatch() }, enabled = active && tree != null && loadedPath == remotePath) { Text("Start queue") }
             }
             if (center.running && batchTotal>0 && results.size<batchTotal) OutlinedButton(onClick = { stopQueue = true; monitor?.cancel() }) { Text("Stop batch") }
-            results.filter { it.success }.forEach { done -> Text("Completed • "+done.item.entry.name) }
+            results.filter { it.success }.forEach { done -> Text(done.message+" • "+done.item.entry.name) }
             results.filter { !it.success }.forEach { failure ->
-                Text(failure.item.entry.name + ": " + failure.message + if(failure.item.entry.directory) " • Partial folder may remain; inspect destination before retrying." else "")
+                Text(failure.item.entry.name + ": " + failure.message + if(failure.item.entry.directory && !failure.skipped) " • Partial folder may remain; inspect destination before retrying." else "")
             }
             if (!busy && active && batchEndpoint==endpointKey && batchRoot!=null && batchFolder!=null && batchPath!=null && TransferBatchPolicy.retryable(results).isNotEmpty()) OutlinedButton(onClick = {
                 val root=batchRoot;val folder=batchFolder;val path=batchPath
@@ -796,5 +843,5 @@ object TransferBatchPolicy {
     fun totalBytes(items:List<QueueItem>):Long = items.fold(0L) { total,item ->
         if(total<0 || item.entry.directory || item.entry.size<0 || Long.MAX_VALUE-total<item.entry.size) -1L else total+item.entry.size
     }
-    fun retryable(results:List<QueueResult>):List<QueueItem> = results.filter { !it.success && !it.item.entry.directory }.map { it.item }
+    fun retryable(results:List<QueueResult>):List<QueueItem> = results.filter { !it.success && !it.skipped && !it.item.entry.directory }.map { it.item }
 }

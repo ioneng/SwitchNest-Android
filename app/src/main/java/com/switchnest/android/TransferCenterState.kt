@@ -42,9 +42,9 @@ class TransferCenterState(private val context:Context) {
         return generation
     }
     fun progress(token:Long,count:Int) { if(running && token==generation) done=count.coerceIn(0,total) }
-    fun finish(token:Long,success:Int,failed:Int,interrupted:Boolean=false) {
+    fun finish(token:Long,success:Int,failed:Int,interrupted:Boolean=false, skipped:Int=0) {
         if(!running || token!=generation) return
-        val summary=if(interrupted) "Transfer interrupted; verify destination files" else "$success completed • $failed unsuccessful"
+        val summary=if(interrupted) "Transfer interrupted; verify destination files" else "$success completed • $failed unsuccessful" + if (skipped > 0) " • $skipped skipped" else ""
         val date=java.text.DateFormat.getDateTimeInstance().format(java.util.Date())
         history=(listOf("$date • $label • $summary")+history).take(20)
         prefs.edit().putString("history",JSONArray(history).toString()).remove("in_progress").apply()
