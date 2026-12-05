@@ -269,11 +269,8 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                     val canEdit = !checking && !externalChecking && !center.running
                     FtpAddressFields(addressInput, portInput, { addressInput = it }, { portInput = it },
                         history, ::fillAddress, canEdit)
-                    TextButton(enabled = canEdit && lastEndpoint != null, onClick = {
-                        lastEndpoint?.let { (host, number) -> fillAddress(host, number) }
-                    }) { Text("Use last successful address") }
+                    FtpServerReminder()
                     Button(onClick={findFtp()},enabled=ftpActive && canEdit,modifier=Modifier.fillMaxWidth()) { Text(if(checking || externalChecking) "Checking…" else "Find My Switch IP") }
-                    Text("START THE FTP SERVER ON YOUR SWITCH 2 FIRST.",style=MaterialTheme.typography.bodySmall,color=Color(0xFFF5C66D),fontWeight=androidx.compose.ui.text.font.FontWeight.Bold)
                     val inputPort = portInput.toIntOrNull()
                     OutlinedButton(enabled=ftpActive && canEdit && addressInput.isNotBlank() && inputPort != null && inputPort in 1..65535,onClick={
                         inputPort?.let { connectTo(addressInput.trim(), it) }
@@ -343,7 +340,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                                 checking || externalChecking, center, { connected ->
                                     ftpConnected = connected
                                     if (connected) rememberConnection(testedHost, testedPort)
-                                }, reconnect, history, lastEndpoint)
+                                }, reconnect, history)
                         }
                     }
                 }

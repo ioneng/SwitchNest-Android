@@ -261,7 +261,7 @@ object FtpBrowser {
 }
 
 @Composable
-fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boolean, selectProfile:(String,Int)->Unit, discover:()->Unit, checking:Boolean, center:TransferCenterState, reportConnection:(Boolean)->Unit, reconnect:Int, addressHistory: List<Pair<String, Int>>, lastAddress: Pair<String, Int>?) {
+fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boolean, selectProfile:(String,Int)->Unit, discover:()->Unit, checking:Boolean, center:TransferCenterState, reportConnection:(Boolean)->Unit, reconnect:Int, addressHistory: List<Pair<String, Int>>) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var remotePath by remember(sourceIp, targetIp, port, active) { mutableStateOf("/") }
@@ -594,9 +594,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
             val addressEditable = navigationAllowed && !checking && !center.running
             FtpAddressFields(addressInput, portInput, { addressInput = it }, { portInput = it },
                 addressHistory, ::fillAddress, addressEditable)
-            TextButton(enabled = addressEditable && lastAddress != null, onClick = {
-                lastAddress?.let { (host, number) -> fillAddress(host, number) }
-            }) { Text("Use last successful address") }
+            FtpServerReminder()
             TextButton(enabled=navigationAllowed && active && !checking && !center.running,onClick={showProfiles=false;discover()}) { Text("Find My Switch IP") }
             val number=portInput.toIntOrNull()
             val parts=addressInput.trim().split('.')
@@ -849,6 +847,16 @@ private fun TransferMonitorPanel(task: TransferMonitor) {
             for(i in 0..2) drawLine(color,Offset(w*.32f,h*(.45f+i*.12f)),Offset(w*.68f,h*(.45f+i*.12f)),strokeWidth=w*.035f)
         }
     }
+}
+
+@Composable
+internal fun FtpServerReminder() {
+    Text(
+        "Start the FTP server on your Switch 2 first.",
+        style = MaterialTheme.typography.bodySmall,
+        color = androidx.compose.ui.graphics.Color(0xFFF5C66D),
+        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+    )
 }
 
 @Composable
