@@ -343,7 +343,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                                 checking || externalChecking, center, { connected ->
                                     ftpConnected = connected
                                     if (connected) rememberConnection(testedHost, testedPort)
-                                }, reconnect)
+                                }, reconnect, history, lastEndpoint)
                         }
                     }
                 }
@@ -430,11 +430,9 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     }
 }
 
-// Keep managers composed so navigation does not dispose active transfer scopes.
-// Hidden pages are not placed, so their ordinary controls cannot receive touches.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FtpAddressFields(
+internal fun FtpAddressFields(
     host: String, port: String, onHostChange: (String) -> Unit, onPortChange: (String) -> Unit,
     history: List<Pair<String, Int>>, onSelect: (String, Int) -> Unit, enabled: Boolean
 ) {
@@ -466,6 +464,7 @@ private fun FtpAddressFields(
     }
 }
 
+// Hidden managers stay composed so navigation preserves active transfer scopes.
 @Composable
 private fun RetainedPage(visible: Boolean, content: @Composable () -> Unit) {
     Layout(content = content, modifier = if (visible) Modifier.widthIn(max=1000.dp).fillMaxSize() else Modifier.size(0.dp)) { measurables, constraints ->

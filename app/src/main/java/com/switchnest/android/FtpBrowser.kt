@@ -34,6 +34,7 @@ import java.net.InetAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 
 data class BrowserEntry(val name: String, val directory: Boolean, val size: Long, val id: String = "")
 
@@ -140,15 +141,31 @@ object FtpBrowser {
             return action(client)
         } finally { if (client.isConnected) runCatching { client.disconnect() } }
     }
-    fun list(source: InetAddress, target: InetAddress, port: Int, path: String): List<BrowserEntry> = session(source, target, port) { client ->
-            require(validPath(path)) { "Invalid remote directory path" }
-            val files = client.listFiles(path)
-            if (client.replyCode == 550) throw DirectoryUnavailable(path)
-            check(client.replyCode in 200..299) { "Directory listing failed: ${client.replyCode}" }
-            files.filter { validName(it.name) && (it.isDirectory || it.isFile) }
-                .map { BrowserEntry(it.name, it.isDirectory, it.size) }
-                .sortedWith(compareBy<BrowserEntry> { !it.directory }.thenBy { it.name.lowercase() })
+    private fun listDirectory(client: FTPClient, path: String): List<BrowserEntry> {
+        require(validPath(path)) { "Invalid remote directory path" }
+        val files = client.listFiles(path)
+        if (client.replyCode == 550) throw DirectoryUnavailable(path)
+        check(client.replyCode in 200..299) { "Directory listing failed: ${client.replyCode}" }
+        return files.filter { validName(it.name) && (it.isDirectory || it.isFile) }
+            .map { BrowserEntry(it.name, it.isDirectory, it.size) }
+            .sortedWith(compareBy<BrowserEntry> { !it.directory }.thenBy { it.name.lowercase() })
     }
+
+    fun list(source: InetAddress, target: InetAddress, port: Int, path: String): List<BrowserEntry> =
+        session(source, target, port) { listDirectory(it, path) }
+
+    internal fun search(source: InetAddress, target: InetAddress, port: Int, pattern: String, check: () -> Unit): FtpSearchResult =
+        session(source, target, port) { client ->
+            FtpSearch.scan(pattern, check) { path ->
+                try {
+                    listDirectory(client, path)
+                } catch (e: DirectoryUnavailable) {
+                    if (path == "/") throw e
+                    null
+                }
+            }
+        }
+
     internal fun isCivappInbox(path: String, name: String, entries: Array<FTPFile>): Boolean =
         path == "/Install civapp" && name.endsWith(".civapp", ignoreCase = true) &&
             entries.any { it.isFile && it.name == "drop civapp here" }
@@ -244,7 +261,7 @@ object FtpBrowser {
 }
 
 @Composable
-fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boolean, selectProfile:(String,Int)->Unit, discover:()->Unit, checking:Boolean, center:TransferCenterState, reportConnection:(Boolean)->Unit, reconnect:Int) {
+fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boolean, selectProfile:(String,Int)->Unit, discover:()->Unit, checking:Boolean, center:TransferCenterState, reportConnection:(Boolean)->Unit, reconnect:Int, addressHistory: List<Pair<String, Int>>, lastAddress: Pair<String, Int>?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var remotePath by remember(sourceIp, targetIp, port, active) { mutableStateOf("/") }
@@ -559,7 +576,6 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         }
     }) { Text("Create") }},dismissButton={TextButton(onClick={copyNewFolder=false}) { Text("Cancel") }})
     val bookmarks=remember { context.getSharedPreferences("ftp_bookmarks",0) }
-    var profiles by remember { mutableStateOf(bookmarks.getStringSet("profiles",emptySet()).orEmpty().toList().sorted()) }
     var favorites by remember { mutableStateOf(bookmarks.getStringSet("paths",emptySet()).orEmpty().filter { FtpBrowser.validPath(it) }.sorted()) }
     var showProfiles by remember { mutableStateOf(false) }
     var showFavorites by remember { mutableStateOf(false) }
@@ -571,8 +587,16 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     if(showProfiles) AlertDialog(onDismissRequest={showProfiles=false},title={Text("FTP Connection")},text={
         Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
             Text(connectionLabel,color=connectionColor)
-            OutlinedTextField(value=addressInput,onValueChange={addressInput=it},label={Text("Switch 2 IP address")},singleLine=true)
-            OutlinedTextField(value=portInput,onValueChange={portInput=it},label={Text("FTP port")},singleLine=true)
+            fun fillAddress(host: String, number: Int) {
+                addressInput = host
+                portInput = number.toString()
+            }
+            val addressEditable = navigationAllowed && !checking && !center.running
+            FtpAddressFields(addressInput, portInput, { addressInput = it }, { portInput = it },
+                addressHistory, ::fillAddress, addressEditable)
+            TextButton(enabled = addressEditable && lastAddress != null, onClick = {
+                lastAddress?.let { (host, number) -> fillAddress(host, number) }
+            }) { Text("Use last successful address") }
             TextButton(enabled=navigationAllowed && active && !checking && !center.running,onClick={showProfiles=false;discover()}) { Text("Find My Switch IP") }
             val number=portInput.toIntOrNull()
             val parts=addressInput.trim().split('.')
@@ -626,9 +650,26 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         },confirmButton={TextButton(onClick={properties=null}) { Text("Close") }})
     }
     var storage by remember { mutableIntStateOf(0) }
+    var searchOpen by remember { mutableStateOf(false) }
+    if (searchOpen) FtpSearchDialog(
+        search = { pattern, check ->
+            val (source, target) = endpoints()
+            FtpBrowser.search(source, target, port, pattern, check)
+        },
+        onDismiss = { searchOpen = false },
+        onOpen = { hit ->
+            searchOpen = false
+            storage = 1
+            load(if (hit.entry.directory) hit.path else FtpBrowser.parentPath(hit.path))
+        }
+    )
     Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(2.dp)) {
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
             NestPageTitle(if(multi) "${queue.size} selected" else "FTP Manager",Modifier.weight(1f))
+            if (!multi) TextButton(
+                enabled = navigationAllowed && active && loadedPath != null && !checking && !center.running,
+                onClick = { searchOpen = true }
+            ) { Text("Search server") }
             Button(modifier=Modifier.heightIn(min=48.dp),enabled=!busy,onClick={if(multi){queue.clear();multi=false}else{results.clear();multi=true}}) { Text(if(multi) "Done" else "Select") }
 
         }
@@ -808,6 +849,72 @@ private fun TransferMonitorPanel(task: TransferMonitor) {
             for(i in 0..2) drawLine(color,Offset(w*.32f,h*(.45f+i*.12f)),Offset(w*.68f,h*(.45f+i*.12f)),strokeWidth=w*.035f)
         }
     }
+}
+
+@Composable
+private fun FtpSearchDialog(
+    search: (String, () -> Unit) -> FtpSearchResult,
+    onDismiss: () -> Unit,
+    onOpen: (FtpSearchHit) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var submitted by remember { mutableStateOf<String?>(null) }
+    var result by remember { mutableStateOf<FtpSearchResult?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(submitted) {
+        val pattern = submitted ?: return@LaunchedEffect
+        val found = withContext(Dispatchers.IO) { runCatching { search(pattern) { ensureActive() } } }
+        found.onSuccess { result = it }.onFailure { error = it.message ?: "FTP search failed" }
+        submitted = null
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Search FTP server") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it.take(255); result = null; error = null },
+                    singleLine = true, enabled = submitted == null,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("File or folder name") },
+                    supportingText = { Text("* matches any text. ? matches one character.") },
+                )
+                if (submitted != null) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text("Searching server…")
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                result?.let { found ->
+                    Text(when (found.hits.size) {
+                        0 -> "No matches found"
+                        1 -> "1 match"
+                        else -> "${found.hits.size} matches"
+                    })
+                    if (found.limited) Text("Search limit reached. Some paths were not checked.")
+                    if (found.unreadable == 1) Text("One folder could not be listed.")
+                    else if (found.unreadable > 1) Text("${found.unreadable} folders could not be listed.")
+                    LazyColumn(Modifier.heightIn(max = 290.dp)) {
+                        items(found.hits) { hit ->
+                            TextButton(onClick = { onOpen(hit) }, modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    Text(hit.entry.name)
+                                    Text(hit.path, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = query.isNotBlank() && submitted == null,
+                onClick = { result = null; error = null; submitted = query.trim() }
+            ) { Text("Search") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(if (submitted == null) "Close" else "Cancel") } },
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
