@@ -9,6 +9,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      PERSISTENT_SIGNING: ${{ github.repository == 'ioneng/SwitchNest-Android' && github.ref == 'refs/heads/develop' && github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -25,8 +27,33 @@ jobs:
         with:
           gradle-version: '8.9'
       - run: gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+      - name: Sign the develop APK with the persistent certificate
+        if: env.PERSISTENT_SIGNING == 'true'
+        env:
+          SIGNING_KEYSTORE: ${{ secrets.SWITCHNEST_SIGNING_KEYSTORE }}
+          SIGNING_PASSWORD: ${{ secrets.SWITCHNEST_SIGNING_PASSWORD }}
+        run: |
+          test -n "$SIGNING_KEYSTORE"
+          test -n "$SIGNING_PASSWORD"
+          umask 077
+          keystore="$(mktemp)"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$SIGNING_KEYSTORE" | base64 --decode > "$keystore"
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          mkdir -p signed
+          "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias switchnest \
+            --ks-pass env:SIGNING_PASSWORD --out signed/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+          cert="$("$apksigner" verify --print-certs signed/app-debug.apk | awk '/certificate SHA-256 digest:/ {print $NF}')"
+          test "$cert" = 7953650e9d11a53b734746a5ad7988ea8c96c650bf58d78307a48240d9c870e6
       - uses: actions/upload-artifact@v4
+        if: env.PERSISTENT_SIGNING == 'true'
         with:
           name: SwitchNest-Android-debug
+          path: signed/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: env.PERSISTENT_SIGNING != 'true'
+        with:
+          name: SwitchNest-Android-CI-only
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
