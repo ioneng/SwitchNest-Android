@@ -82,6 +82,32 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     var reconnect by remember { mutableIntStateOf(0) }
     var discoveryRequested by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val endpointPrefs = remember { context.getSharedPreferences("last_ftp", Context.MODE_PRIVATE) }
+    var history by remember {
+        mutableStateOf(FtpAddressHistory.decode(endpointPrefs.getString("history", "").orEmpty()))
+    }
+    // Older versions also saved banner-only checks, so use that address as a hint until verified.
+    val legacyEndpoint = remember { FtpAddressHistory.decode(endpointPrefs.getString("endpoint", "").orEmpty()).firstOrNull() }
+    val lastEndpoint = history.firstOrNull() ?: legacyEndpoint
+    var addressInput by rememberSaveable { mutableStateOf("") }
+    var portInput by rememberSaveable { mutableStateOf("1337") }
+    fun fillAddress(host: String, number: Int) {
+        addressInput = host
+        portInput = number.toString()
+    }
+    fun connectTo(host: String, number: Int) {
+        fillAddress(host, number)
+        ip = host
+        port = number.toString()
+        reconnect++
+    }
+    fun rememberConnection(host: String, number: Int) {
+        val updated = FtpAddressHistory.record(history, host, number)
+        if (updated != history) {
+            endpointPrefs.edit().putString("history", FtpAddressHistory.encode(updated)).apply()
+            history = updated
+        }
+    }
     val modePrefs=remember { context.getSharedPreferences("connection_mode",0) }
     var external by remember { mutableStateOf(modePrefs.getBoolean("pc_hotspot",false)) }
     var modeSettings by rememberSaveable { mutableStateOf(false) }
@@ -110,9 +136,8 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
         externalChecking=true
         externalMessage="Searching Wi-Fi subnet..."
         val sourceSnapshot=externalIp
-        val current=ip to (port.toIntOrNull() ?: 1337)
-        val prefs=context.getSharedPreferences("last_ftp",0)
-        val saved=prefs.getString("endpoint","").orEmpty()
+        val current=addressInput to (portInput.toIntOrNull() ?: 1337)
+        val cached=lastEndpoint
         scope.launch {
             val result=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching {
                 val iface=wifiAddress() ?: error("Wi-Fi interface unavailable")
@@ -122,16 +147,15 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 fun verify(address:String, number:Int): Boolean = address in hosts && number in 1..65535 && runCatching {
                     FtpBrowser.list(source,java.net.InetAddress.getByName(address),number,"/")
                 }.isSuccess
-                val cached=saved.substringBeforeLast(':',"") to (saved.substringAfterLast(':',"").toIntOrNull() ?: 1337)
-                val preferred=listOf(current,cached).distinct().firstOrNull { verify(it.first,it.second) }
+                val preferred=listOfNotNull(current,cached).distinct().firstOrNull { verify(it.first,it.second) }
                 if(preferred!=null) listOf(preferred) else HotspotDiscovery.findEndpoints(iface) { true }.filter { verify(it.first,it.second) }
             } }
             if(external && externalIp==sourceSnapshot) {
                 val found=result.getOrDefault(emptyList())
                 if(found.size==1) {
                     val (address,number)=found.single()
-                    ip=address;port=number.toString();reconnect++
-                    prefs.edit().putString("endpoint","$address:$number").apply()
+                    connectTo(address, number)
+                    rememberConnection(address, number)
                     externalMessage="FTP login verified via Wi-Fi"
                 } else externalMessage=result.exceptionOrNull()?.message ?: if(found.isEmpty()) "No FTP server found" else "Multiple FTP servers found; enter IP manually"
             }
@@ -139,10 +163,6 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
         }
     }
     val center=remember { TransferCenterState(context.applicationContext) }
-    val endpointPrefs=remember { context.getSharedPreferences("last_ftp",0) }
-    var manual by rememberSaveable { mutableStateOf(false) }
-    var requestedEndpoint by remember { mutableStateOf("") }
-    LaunchedEffect(diagnostics,checking) { if(!checking && requestedEndpoint.isNotBlank() && diagnostics.startsWith("FTP service found at "+requestedEndpoint+";")) { endpointPrefs.edit().putString("endpoint",requestedEndpoint).apply();requestedEndpoint="" } }
     var showTransferHistory by remember { mutableStateOf(false) }
     val notificationPermission=androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     if(showTransferHistory) AlertDialog(onDismissRequest={showTransferHistory=false},title={Text("FTP transfer history")},text={
@@ -155,9 +175,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     LaunchedEffect(checking, detectedEndpoint, discoveryRequested) {
         if (discoveryRequested && !checking) {
             detectedEndpoint?.let { (host, number) ->
-                ip = host
-                port = number.toString()
-                reconnect++
+                connectTo(host, number)
             }
             discoveryRequested = false
         }
@@ -182,7 +200,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     var resetSettings by rememberSaveable { mutableStateOf(false) }
     if(resetSettings) AlertDialog(onDismissRequest={resetSettings=false},title={Text("Reset settings?")},text={Text("Restore the default hotspot mode, Wi-Fi name and theme. The hotspot password will need to be configured again. Saved files, homebrew and FTP bookmarks will not be removed.")},confirmButton={TextButton(enabled=editable,onClick={
         prefs.edit().remove("direct").remove("ssid").remove("password").apply()
-        direct=true;ssid="DIRECT-SN-SwitchNest";password="";ip="";port="1337";changeTheme(NestThemeMode.DARK);resetSettings=false
+        direct=true;ssid="DIRECT-SN-SwitchNest";password="";ip="";port="1337";fillAddress("",1337);changeTheme(NestThemeMode.DARK);resetSettings=false
     }) { Text("Reset") }},dismissButton={TextButton(onClick={resetSettings=false}) { Text("Cancel") }})
     if(setup) AlertDialog(onDismissRequest={setup=false},title={Text("Set up your hotspot")},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -248,22 +266,33 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     Text("Nintendo Switch 2",style=MaterialTheme.typography.titleLarge)
-                    Text(if(ip.isBlank()) "Waiting for FTP discovery" else "FTP address: $ip:$port")
-                    Button(onClick={findFtp()},enabled=ftpActive && !checking && !externalChecking && !center.running,modifier=Modifier.fillMaxWidth()) { Text(if(checking || externalChecking) "Checking…" else "Find My Switch IP") }
+                    val canEdit = !checking && !externalChecking && !center.running
+                    FtpAddressFields(addressInput, portInput, { addressInput = it }, { portInput = it },
+                        history, ::fillAddress, canEdit)
+                    TextButton(enabled = canEdit && lastEndpoint != null, onClick = {
+                        lastEndpoint?.let { (host, number) -> fillAddress(host, number) }
+                    }) { Text("Use last successful address") }
+                    Button(onClick={findFtp()},enabled=ftpActive && canEdit,modifier=Modifier.fillMaxWidth()) { Text(if(checking || externalChecking) "Checking…" else "Find My Switch IP") }
                     Text("START THE FTP SERVER ON YOUR SWITCH 2 FIRST.",style=MaterialTheme.typography.bodySmall,color=Color(0xFFF5C66D),fontWeight=androidx.compose.ui.text.font.FontWeight.Bold)
-                    if(ftpConnected) Text("Connected to FTP server successfully",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.bodyMedium) else if(ip.isNotBlank()) Text("FTP connection not verified",color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
-                    if(!checking && diagnostics.startsWith("No FTP server found")) Text(diagnostics,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
-                    TextButton(onClick={manual=!manual},enabled=!center.running) { Text(if(manual) "Hide manual connection" else "Enter IP manually") }
-                    if(manual) {
-                        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(value=ip,onValueChange={ip=it},label={Text("Switch IP")},singleLine=true,modifier=Modifier.weight(2f),enabled=!checking && !center.running)
-                            OutlinedTextField(value=port,onValueChange={port=it},label={Text("Port")},singleLine=true,modifier=Modifier.weight(1f),enabled=!checking && !center.running)
-                        }
-                        TextButton(enabled=!checking && !center.running && endpointPrefs.contains("endpoint"),onClick={val saved=endpointPrefs.getString("endpoint","").orEmpty();ip=saved.substringBefore(":");port=saved.substringAfter(":","1337")}) { Text("Use last successful address") }
-                        OutlinedButton(enabled=ftpActive && !checking && !externalChecking && !center.running && ip.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535,onClick={if(external) reconnect++ else {requestedEndpoint="$ip:$port";checkFtp(ip,port.toIntOrNull() ?: 0)}}) { Text("Check FTP connection") }
-                        Text(diagnostics,style=MaterialTheme.typography.bodySmall)
+                    val inputPort = portInput.toIntOrNull()
+                    OutlinedButton(enabled=ftpActive && canEdit && addressInput.isNotBlank() && inputPort != null && inputPort in 1..65535,onClick={
+                        inputPort?.let { connectTo(addressInput.trim(), it) }
+                    }) { Text("Check FTP connection") }
+                    if (ftpConnected && addressInput.trim() == ip && inputPort == port.toIntOrNull()) {
+                        Text("Connected to FTP server successfully", color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.bodyMedium)
+                    } else if (addressInput.isNotBlank()) {
+                        Text("FTP connection not verified", color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
                     }
-                    if(ip.isNotBlank() && ftpActive) OutlinedButton(onClick={tab=1},modifier=Modifier.fillMaxWidth()) { Text("Open FTP Manager") }
+                    if (!external && !checking && (diagnostics.startsWith("FTP candidates:") || diagnostics.startsWith("No FTP server found"))) {
+                        Text(diagnostics, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (ftpActive && addressInput.isNotBlank() && inputPort != null && inputPort in 1..65535) {
+                        val selected = addressInput.trim() == ip && inputPort == port.toIntOrNull()
+                        OutlinedButton(enabled = selected || canEdit, onClick = {
+                            if (!selected) connectTo(addressInput.trim(), inputPort)
+                            tab = 1
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Open FTP Manager") }
+                    }
                 }
             }
             OutlinedCard(Modifier.fillMaxWidth()) {
@@ -307,7 +336,15 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 }
                 RetainedPage(tab == 1) {
                     Column(Modifier.fillMaxSize().padding(12.dp)) {
-                        key(ftpSource, ip, port, ftpActive) { FtpBrowserPanel(ftpSource, ip, port.toIntOrNull() ?: 0, ftpActive, { address, number -> ip=address; port=number.toString() }, {findFtp()}, checking || externalChecking, center, {ftpConnected=it}, reconnect) }
+                        val testedHost = ip
+                        val testedPort = port.toIntOrNull() ?: 0
+                        key(ftpSource, testedHost, testedPort, ftpActive) {
+                            FtpBrowserPanel(ftpSource, testedHost, testedPort, ftpActive, ::connectTo, {findFtp()},
+                                checking || externalChecking, center, { connected ->
+                                    ftpConnected = connected
+                                    if (connected) rememberConnection(testedHost, testedPort)
+                                }, reconnect)
+                        }
                     }
                 }
                 RetainedPage(tab == 2) {
@@ -357,9 +394,9 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 if(hotspot.state==HotspotState.ACTIVE) {
                     OutlinedButton(onClick=checkNetwork,enabled=!checking) { Text("DNS / network diagnostics") }
                     Text("FTP discovery checks ports 1337 and 5000.")
-                    OutlinedTextField(value=ip,onValueChange={ip=it},label={Text("Switch 2 IPv4 address")},singleLine=true,modifier=Modifier.fillMaxWidth())
-                    OutlinedTextField(value=port,onValueChange={port=it},label={Text("FTP port")},singleLine=true,modifier=Modifier.fillMaxWidth())
-                    OutlinedButton(onClick={checkFtp(ip,port.toIntOrNull() ?: 0)},enabled=!checking && ip.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535) { Text("Check Switch FTP") }
+                    OutlinedTextField(value=addressInput,onValueChange={addressInput=it},label={Text("Switch 2 IPv4 address")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                    OutlinedTextField(value=portInput,onValueChange={portInput=it},label={Text("FTP port")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                    OutlinedButton(onClick={checkFtp(addressInput,portInput.toIntOrNull() ?: 0)},enabled=!checking && addressInput.isNotBlank() && (portInput.toIntOrNull() ?: 0) in 1..65535) { Text("Check Switch FTP") }
                     Text(diagnostics)
                     OutlinedButton(onClick=detectHotspot) { Text("Detect hotspot IPv4") }
                     OutlinedButton(onClick=startHttp) { Text("Restart compatibility responder") }
@@ -395,6 +432,40 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
 
 // Keep managers composed so navigation does not dispose active transfer scopes.
 // Hidden pages are not placed, so their ordinary controls cannot receive touches.
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FtpAddressFields(
+    host: String, port: String, onHostChange: (String) -> Unit, onPortChange: (String) -> Unit,
+    history: List<Pair<String, Int>>, onSelect: (String, Int) -> Unit, enabled: Boolean
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ExposedDropdownMenuBox(
+            expanded = expanded && enabled && history.isNotEmpty(),
+            onExpandedChange = { expanded = it && enabled && history.isNotEmpty() },
+            modifier = Modifier.weight(2f)
+        ) {
+            OutlinedTextField(
+                value = host, onValueChange = { expanded = false; onHostChange(it) },
+                label = { Text("Switch IP") }, singleLine = true, enabled = enabled,
+                modifier = Modifier.fillMaxWidth().menuAnchor(MenuAnchorType.PrimaryEditable, enabled)
+            )
+            ExposedDropdownMenu(expanded = expanded && enabled && history.isNotEmpty(), onDismissRequest = { expanded = false }) {
+                history.forEach { (address, number) ->
+                    DropdownMenuItem(text = { Text("$address:$number") }, onClick = {
+                        expanded = false
+                        onSelect(address, number)
+                    })
+                }
+            }
+        }
+        OutlinedTextField(
+            value = port, onValueChange = onPortChange, label = { Text("Port") },
+            singleLine = true, enabled = enabled, modifier = Modifier.weight(1f)
+        )
+    }
+}
+
 @Composable
 private fun RetainedPage(visible: Boolean, content: @Composable () -> Unit) {
     Layout(content = content, modifier = if (visible) Modifier.widthIn(max=1000.dp).fillMaxSize() else Modifier.size(0.dp)) { measurables, constraints ->

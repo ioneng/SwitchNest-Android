@@ -151,6 +151,18 @@ object FtpBrowser {
         path == "/Install civapp" && name.endsWith(".civapp", ignoreCase = true) &&
             entries.any { it.isFile && it.name == "drop civapp here" }
 
+    internal fun verifyUploadedSize(sent: Long, sizeReply: String?, directory: Array<FTPFile>, tempName: String, readBackSize: () -> Long) {
+        val remoteSize = sizeReply?.trim()?.toLongOrNull()
+            ?: directory.singleOrNull { it.isFile && it.name == tempName }?.size
+        check(remoteSize != null && remoteSize >= 0) { "FTP server could not report the temporary file size after upload ($sent bytes sent)" }
+        if (remoteSize == 0L && sent > 0) {
+            val received = readBackSize()
+            check(received == sent) { "Uploaded size mismatch: sent $sent bytes, read back $received" }
+        } else {
+            check(remoteSize == sent) { "Uploaded size mismatch: sent $sent bytes, server reports $remoteSize" }
+        }
+    }
+
     fun upload(source: InetAddress, target: InetAddress, port: Int, path: String, name: String, input: java.io.InputStream, monitor: TransferMonitor) = session(source, target, port) { client ->
         require(validName(name) && validPath(path))
         val finalPath = path.trimEnd('/') + "/" + name
@@ -169,19 +181,35 @@ object FtpBrowser {
             check(client.storeFile(finalPath, input)) { "Package submission failed: ${client.replyCode}" }
             return@session
         }
-        val temp = path.trimEnd('/') + "/.switchnest-" + java.util.UUID.randomUUID() + ".part"
+        // A visible temporary name also works on servers that omit dotfiles from LIST.
+        val tempName = "switchnest-" + java.util.UUID.randomUUID() + ".part"
+        val temp = path.trimEnd('/') + "/" + tempName
         client.setCopyStreamListener(monitor.listener())
         var completed = false
         try {
             check(client.storeFile(temp, input)) { "Upload failed" }
             client.setCopyStreamListener(null)
-            run {
-                check(TransferIntegrity.matches(monitor.total,monitor.bytes.get())) { "Source size changed during upload" }
-                val uploaded = client.listFiles(temp)
-                check(client.replyCode in 200..299 && uploaded.size == 1 && uploaded[0].isFile && uploaded[0].size == monitor.bytes.get()) { "Uploaded size verification failed" }
+            val sent = monitor.bytes.get()
+            check(TransferIntegrity.matches(monitor.total, sent)) { "Source size changed during upload" }
+            val sizeReply = client.getSize(temp)
+            val directory = ensureAbsent()
+            verifyUploadedSize(sent, sizeReply, directory, tempName) {
+                var received = 0L
+                val stream = client.retrieveFileStream(temp) ?: error("Cannot read back upload: FTP ${client.replyCode}")
+                stream.use {
+                    val buffer = ByteArray(65536)
+                    while (true) {
+                        monitor.check()
+                        val count = it.read(buffer)
+                        if (count < 0) break
+                        received += count
+                        check(received <= sent) { "Uploaded file exceeds $sent bytes" }
+                    }
+                }
+                check(client.completePendingCommand()) { "Upload readback failed: FTP ${client.replyCode}" }
+                ensureAbsent()
+                received
             }
-            client.setCopyStreamListener(null)
-            ensureAbsent()
             monitor.finalizeTransfer()
             check(client.rename(temp, finalPath)) { "Cannot finalize upload" }
             completed = true
