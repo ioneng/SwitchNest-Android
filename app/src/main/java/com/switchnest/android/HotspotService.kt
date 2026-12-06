@@ -4,6 +4,7 @@ import android.content.*
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pGroup
 import android.os.*
 import java.net.*
 import androidx.compose.runtime.*
@@ -21,8 +22,21 @@ internal enum class WifiDirectBand(val label: String, val platformBand: Int) {
     }
 }
 
+internal fun matchesDirectGroup(
+    expectedName: String,
+    expectedPassphrase: String,
+    isGroupOwner: Boolean,
+    interfaceName: String?,
+    networkName: String?,
+    passphrase: String?,
+): Boolean =
+    isGroupOwner && !interfaceName.isNullOrBlank() && expectedName.isNotBlank() &&
+        expectedPassphrase.isNotBlank() && networkName == expectedName && passphrase == expectedPassphrase
+
 class HotspotService : Service() {
     companion object {
+        internal const val RESTORE_DIRECT = "RESTORE_DIRECT"
+        internal const val DIRECT_GROUP_OWNED = "direct_group_owned"
         var instance by mutableStateOf<HotspotService?>(null)
             private set
     }
@@ -65,7 +79,9 @@ class HotspotService : Service() {
             manager.requestGroupInfo(ch) { group ->
                 if (token != generation || destroyed) return@requestGroupInfo
                 groupCheckPending = false
-                if (group == null || !group.isGroupOwner || group.`interface` != directInterface) {
+                if (group == null || group.`interface` != directInterface ||
+                    !matchesDirectGroup(ui.ssid, ui.password, group.isGroupOwner, group.`interface`, group.networkName, group.passphrase)
+                ) {
                     ownsGroup = false
                     recover("Wi-Fi Direct group lost; attempting bounded recovery")
                 }
@@ -99,7 +115,7 @@ class HotspotService : Service() {
         ui = HotspotUi(HotspotState.ERROR, message = "Wi-Fi Direct permission unavailable")
     }
     @android.annotation.SuppressLint("MissingPermission")
-    private fun startDirect(token: Int, band: WifiDirectBand, attempt: Int = 0) {
+    private fun startDirect(token: Int, band: WifiDirectBand, restoreOnly: Boolean = false, attempt: Int = 0) {
         if (!hasDirectPermission()) { directPermissionError(); return }
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         if (!wifi.isWifiEnabled) { ui = HotspotUi(HotspotState.ERROR, message = "Enable Wi-Fi on your phone, then retry. Mobile data may remain enabled for client isolation testing."); return }
@@ -120,14 +136,27 @@ class HotspotService : Service() {
         val config = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(password).setGroupOperatingBand(band.platformBand).build()
         try { manager.requestGroupInfo(ch) { existing ->
             if (token != generation) return@requestGroupInfo
-            if (existing != null) { ui = HotspotUi(HotspotState.ERROR, message = "Existing Wi-Fi Direct group; disconnect it first"); return@requestGroupInfo }
+            if (existing != null && matchesDirectGroup(name, password, existing.isGroupOwner, existing.`interface`, existing.networkName, existing.passphrase)) {
+                ownsGroup = true
+                activateDirect(existing, token, band)
+                return@requestGroupInfo
+            }
+            if (restoreOnly) {
+                prefs.edit().remove(DIRECT_GROUP_OWNED).apply()
+                stopSelf()
+                return@requestGroupInfo
+            }
+            if (existing != null) {
+                ui = HotspotUi(HotspotState.ERROR, message = "Another Wi-Fi Direct group is active. Disconnect it first.")
+                return@requestGroupInfo
+            }
             if (!hasDirectPermission()) { directPermissionError(); return@requestGroupInfo }
             try { manager.createGroup(ch, config, object : WifiP2pManager.ActionListener {
                 override fun onFailure(reason: Int) {
                     if (token != generation) return
                     if (reason == WifiP2pManager.BUSY && attempt < 2) {
                         ui = HotspotUi(HotspotState.STARTING, message = "Wi-Fi Direct busy; retry ${attempt + 1}/2")
-                        ticker.postDelayed({ if (token == generation && !destroyed) startDirect(token, band, attempt + 1) }, 2000L * (attempt + 1))
+                        ticker.postDelayed({ if (token == generation && !destroyed) startDirect(token, band, attempt = attempt + 1) }, 2000L * (attempt + 1))
                     } else {
                         val detail = when (reason) {
                             WifiP2pManager.BUSY -> "Wi-Fi Direct busy; enable Wi-Fi, disable mobile hotspot and retry"
@@ -157,20 +186,24 @@ class HotspotService : Service() {
         try { manager.requestGroupInfo(ch) { group ->
             if (token != generation) return@requestGroupInfo
             if (group != null && group.isGroupOwner) {
-                val frequency = group.frequency
-                if (!band.acceptsFrequency(frequency)) {
-                    stopHotspot()
-                    ui = HotspotUi(HotspotState.ERROR, message = "Could not confirm a 5 GHz Wi-Fi Direct group. Try Auto or 2.4 GHz.")
-                    return@requestGroupInfo
-                }
-                directInterface = group.`interface`
-                ui = HotspotUi(HotspotState.ACTIVE, group.networkName.orEmpty(), group.passphrase.orEmpty(),
-                    "Wi-Fi Direct active; client internet isolation unverified", frequency.takeIf { it > 0 })
-                retryDetection(token, 10)
-                beginHealth()
+                activateDirect(group, token, band)
             } else if (remaining > 0) ticker.postDelayed({ pollDirect(token, band, remaining - 1) }, 500)
             else { stopHotspot(); ui = HotspotUi(HotspotState.ERROR, message = "Wi-Fi Direct group not ready") }
         } } catch (e: SecurityException) { directPermissionError() }
+    }
+    private fun activateDirect(group: WifiP2pGroup, token: Int, band: WifiDirectBand) {
+        val frequency = group.frequency
+        if (!band.acceptsFrequency(frequency)) {
+            stopHotspot()
+            ui = HotspotUi(HotspotState.ERROR, message = "Could not confirm a 5 GHz Wi-Fi Direct group. Try Auto or 2.4 GHz.")
+            return
+        }
+        directInterface = group.`interface`
+        getSharedPreferences("hotspot", MODE_PRIVATE).edit().putBoolean(DIRECT_GROUP_OWNED, true).apply()
+        ui = HotspotUi(HotspotState.ACTIVE, group.networkName.orEmpty(), group.passphrase.orEmpty(),
+            "Wi-Fi Direct active; client internet isolation unverified", frequency.takeIf { it > 0 })
+        retryDetection(token, 10)
+        beginHealth()
     }
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     @Volatile private var generation = 0
@@ -362,7 +395,7 @@ class HotspotService : Service() {
         }.start()
     }
 
-    fun startHotspot() {
+    fun startHotspot(restoreOnly: Boolean = false) {
         if (ui.state == HotspotState.STARTING || ui.state == HotspotState.ACTIVE) return
         ticker.removeCallbacks(retry)
         before = try { HotspotDiscovery.interfaces().map { HotspotDiscovery.key(it) }.toSet() } catch (e: Exception) { ui = HotspotUi(HotspotState.ERROR, message = "Cannot inspect network interfaces"); return }
@@ -371,7 +404,7 @@ class HotspotService : Service() {
         try {
             if (direct) {
                 val band = WifiDirectBand.fromPreference(getSharedPreferences("hotspot", MODE_PRIVATE).getString(WifiDirectBand.PREF_KEY, null))
-                startDirect(token, band)
+                startDirect(token, band, restoreOnly)
                 return
             }
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -429,7 +462,14 @@ class HotspotService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP") { stopHotspot(); stopSelf(); return START_NOT_STICKY }
+        val prefs = getSharedPreferences("hotspot", MODE_PRIVATE)
+        val restoreOnly = intent?.action == RESTORE_DIRECT
+        if (intent?.action == "STOP") {
+            prefs.edit().remove(DIRECT_GROUP_OWNED).apply()
+            stopHotspot()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("hotspot", "Offline hotspot", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 1, Intent(this, HotspotService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -439,8 +479,12 @@ class HotspotService : Service() {
         if (ui.state == HotspotState.ACTIVE || ui.state == HotspotState.STARTING) return START_NOT_STICKY
         retries = 0
         httpWanted = true
-        direct = getSharedPreferences("hotspot", MODE_PRIVATE).getBoolean("direct", true)
-        startHotspot()
+        direct = prefs.getBoolean("direct", true)
+        if (restoreOnly && (!direct || !prefs.getBoolean(DIRECT_GROUP_OWNED, false))) {
+            stopSelf()
+        } else {
+            startHotspot(restoreOnly)
+        }
         return START_NOT_STICKY
     }
     override fun onDestroy() {

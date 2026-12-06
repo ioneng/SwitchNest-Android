@@ -48,19 +48,30 @@ class MainActivity : ComponentActivity() {
         if (granted && !isDestroyed) startHotspot()
         else if (!isDestroyed) error = "Wi-Fi permission denied"
     }
+    private fun hotspotPermission() = if (Build.VERSION.SDK_INT >= 33)
+        Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
     private fun requestHotspot() {
-        val required = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
+        val required = hotspotPermission()
         if (checkSelfPermission(required) == PackageManager.PERMISSION_GRANTED) startHotspot()
         else permission.launch(if (Build.VERSION.SDK_INT >= 33) arrayOf(required) else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, required))
     }
     private var error by mutableStateOf("")
-    private fun startHotspot() {
+    private fun startHotspot(action: String? = null) {
         error = ""
-        try { startForegroundService(android.content.Intent(this, HotspotService::class.java)) }
+        try { startForegroundService(Intent(this, HotspotService::class.java).setAction(action)) }
         catch (e: RuntimeException) { error = "Unable to start service: ${e.javaClass.simpleName}" }
     }
     private fun stopHotspot() {
-        stopService(android.content.Intent(this, HotspotService::class.java))
+        startService(Intent(this, HotspotService::class.java).setAction("STOP"))
+    }
+    override fun onStart() {
+        super.onStart()
+        if (HotspotService.instance != null || checkSelfPermission(hotspotPermission()) != PackageManager.PERMISSION_GRANTED) return
+        if (getSharedPreferences("connection_mode", MODE_PRIVATE).getBoolean("pc_hotspot", false)) return
+        val prefs = getSharedPreferences("hotspot", MODE_PRIVATE)
+        if (prefs.getBoolean("direct", true) && prefs.getBoolean(HotspotService.DIRECT_GROUP_OWNED, false)) {
+            startHotspot(HotspotService.RESTORE_DIRECT)
+        }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -204,7 +215,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     var aboutSettings by rememberSaveable { mutableStateOf(false) }
     var resetSettings by rememberSaveable { mutableStateOf(false) }
     if(resetSettings) AlertDialog(onDismissRequest={resetSettings=false},title={Text("Reset settings?")},text={Text("Restore the default hotspot mode, Wi-Fi band, Wi-Fi name and theme. The hotspot password will need to be configured again. Saved files, homebrew and FTP bookmarks will not be removed.")},confirmButton={TextButton(enabled=editable,onClick={
-        prefs.edit().remove("direct").remove("ssid").remove("password").remove(WifiDirectBand.PREF_KEY).apply()
+        prefs.edit().remove("direct").remove("ssid").remove("password").remove(WifiDirectBand.PREF_KEY).remove(HotspotService.DIRECT_GROUP_OWNED).apply()
         direct=true;directBand=WifiDirectBand.TWO_GHZ;ssid="DIRECT-SN-SwitchNest";password="";ip="";port="1337";fillAddress("",1337);changeTheme(NestThemeMode.DARK);resetSettings=false
     }) { Text("Reset") }},dismissButton={TextButton(onClick={resetSettings=false}) { Text("Cancel") }})
     if(setup) AlertDialog(onDismissRequest={setup=false},title={Text("Set up your hotspot")},text={
