@@ -42,6 +42,7 @@ class CatalogWorker(context:Context,params:WorkerParameters):Worker(context,para
         val notificationsAllowed=manager.areNotificationsEnabled() && manager.getNotificationChannel("catalog_updates").importance!=NotificationManager.IMPORTANCE_NONE && (Build.VERSION.SDK_INT<33 || context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED)
         var changed=0
         val edit=prefs.edit()
+        val checkedReleases = mutableMapOf<String, HomebrewRelease>()
         if(records.isNotEmpty()) {
             val start=prefs.getInt("cursor",0).coerceAtLeast(0)%records.size
             val count=minOf(20,records.size)
@@ -51,6 +52,7 @@ class CatalogWorker(context:Context,params:WorkerParameters):Worker(context,para
                 val repo=group.first().repo
                 val latest=runCatching { if(prefs.getBoolean("prerelease",false)) GithubReleases.history(repo,1).firstOrNull { release -> release.assets.any { GithubReleases.validAsset(repo,it) } } else GithubReleases.latest(repo,true) }.getOrNull() ?: continue
                 if(latest.assets.none { GithubReleases.validAsset(repo,it) }) continue
+                if (!latest.prerelease) checkedReleases[repo] = latest
                 val key="seen:"+repo.lowercase(java.util.Locale.ROOT)
                 edit.putString("latest:"+repo.lowercase(java.util.Locale.ROOT),latest.tag)
                 if(group.any { it.tag!=latest.tag } && prefs.getString(key,"")!=latest.tag) { changed++; if(notificationsAllowed) edit.putString(key,latest.tag) }
@@ -58,6 +60,7 @@ class CatalogWorker(context:Context,params:WorkerParameters):Worker(context,para
             edit.putInt("cursor",(start+count)%records.size)
         }
         if(isStopped || !prefs.getBoolean("enabled",false)) return Result.success()
+        if (checkedReleases.isNotEmpty()) runCatching { CommunityCache.recordReleases(context, checkedReleases) }
         edit.putLong("last_check",System.currentTimeMillis()).apply()
         if(newCount>0 || changed>0) {
             val manager=context.getSystemService(NotificationManager::class.java)

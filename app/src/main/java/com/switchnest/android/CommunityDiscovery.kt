@@ -74,14 +74,17 @@ object CommunityDiscovery {
             else -> "Other"
         }
     }
-    private fun fetch(url:String):String {
+    internal fun fetch(url:String):String {
         val u=URI(url)
         require(u.scheme == "https" && u.userInfo == null && u.port == -1 &&
-            (u.host in listOf("raw.githubusercontent.com", "www.reddit.com") || url == directoryCatalog))
+            (u.host in listOf("raw.githubusercontent.com", "www.reddit.com") || url == directoryCatalog ||
+                url == "${directory}github-sync.json" ||
+                (u.host == "api.github.com" && u.path in listOf("/search/repositories", "/search/commits"))))
         val c=NetworkRoutes.internet(URL(url)) as HttpsURLConnection
         c.instanceFollowRedirects=false
         c.connectTimeout=5000
         c.readTimeout=8000
+        if (u.host == "api.github.com") c.setRequestProperty("Accept", "application/vnd.github+json")
         c.setRequestProperty("User-Agent","SwitchNest-Android/0.5 (read-only catalog)")
         try {
             check(c.responseCode==200) { "HTTP "+c.responseCode }
@@ -91,7 +94,7 @@ object CommunityDiscovery {
                 while(true) {
                     val n=input.read(buf)
                     if(n<0) break
-                    check(out.size()+n<=1024*1024) { "Catalog too large" }
+                    check(out.size()+n <= if (u.host == "api.github.com") 2 * 1024 * 1024 else 1024 * 1024) { "Catalog too large" }
                     out.write(buf,0,n)
                 }
                 out.toString("UTF-8")

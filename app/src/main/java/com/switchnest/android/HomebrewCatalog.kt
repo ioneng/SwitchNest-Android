@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -63,7 +64,7 @@ object HomebrewCatalog {
     fun validRepository(value: String) = value.matches(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")) && value.substringAfter('/') !in listOf(".", "..")
     fun filter(entries: List<HomebrewEntry>, query: String, category: String) = entries.filter {
         (category == "All" || it.category == category) && listOf(it.name, it.repository, it.category).any { field -> field.contains(query.trim(), true) }
-    }.sortedBy { it.name.lowercase(java.util.Locale.ROOT) }
+    }
 }
 internal data class PendingPackage(val files: StagedHomebrew, val identity: Triple<String, String, String>)
 
@@ -85,6 +86,7 @@ internal class HomebrewStaging {
 fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var snapshot by remember { mutableStateOf(CommunityCache.Snapshot(CommunityDiscovery.Result(emptyList(),emptyList(),emptyList()),0)) }
     var releaseEntry by remember { mutableStateOf<HomebrewEntry?>(null) }
     var installationSuccess by remember { mutableStateOf<Pair<String,String>?>(null) }
     var release by remember { mutableStateOf<HomebrewRelease?>(null) }
@@ -232,8 +234,17 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
         releaseError = ""
         loading = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { GithubReleases.latest(entry.repository, force) } }
-            result.onSuccess { release = it }.onFailure { releaseError = it.message ?: "Connection failed" }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val latest = GithubReleases.latest(entry.repository, force)
+                    val updated = runCatching { CommunityCache.recordReleases(context, mapOf(entry.repository to latest)) }.getOrNull()
+                    latest to updated
+                }
+            }
+            result.onSuccess { (latest, updated) ->
+                release = latest
+                if (updated != null) snapshot = updated.copy(result = updated.result.copy(warnings = snapshot.result.warnings))
+            }.onFailure { releaseError = it.message ?: "Connection failed" }
             loading = false
         }
     }
@@ -261,14 +272,17 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
     var name by remember { mutableStateOf("") }
     var repo by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
-    var snapshot by remember { mutableStateOf(CommunityCache.Snapshot(CommunityDiscovery.Result(emptyList(),emptyList(),emptyList()),0)) }
     val discovered = snapshot.result
     LaunchedEffect(Unit) { snapshot = withContext(Dispatchers.IO) { CommunityCache.read(context) }; if(System.currentTimeMillis()-snapshot.checked>86400000L) { runCatching { withContext(Dispatchers.IO) { CommunityCache.refresh(context) } }.onSuccess { snapshot=it } } }
     var discovering by remember { mutableStateOf(false) }
     var showSources by remember { mutableStateOf(false) }
     val customSnapshot=custom.toList()
     val entries=remember(customSnapshot,discovered.entries) { (HomebrewCatalog.starter+customSnapshot+discovered.entries).distinctBy { it.repository.ifBlank { it.name }.lowercase(java.util.Locale.ROOT) } }
-    val visible=remember(entries,query,category) { HomebrewCatalog.filter(entries,query,category) }
+    var sortName by rememberSaveable { mutableStateOf(CatalogSort.NAME.name) }
+    val sort = CatalogSort.entries.firstOrNull { it.name == sortName } ?: CatalogSort.NAME
+    val visible = remember(entries, query, category, sort, snapshot.metrics) {
+        CatalogMetrics.sorted(HomebrewCatalog.filter(entries, query, category), sort, snapshot.metrics)
+    }
     var toolsExpanded by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf<HomebrewEntry?>(null) }
     details?.let { entry ->
@@ -479,6 +493,7 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
     val recorded=remember(receipts) { receipts.groupBy { it.repo.lowercase(java.util.Locale.ROOT) to it.target }.values.mapNotNull { it.lastOrNull() }.filter { !it.removed }.groupBy { it.repo.lowercase(java.util.Locale.ROOT) } }
     val shown=remember(visible,installedOnly,recorded) { visible.filter { !installedOnly || recorded.containsKey(it.repository.lowercase(java.util.Locale.ROOT)) } }
     var categoryMenu by remember { mutableStateOf(false) }
+    var sortMenu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
     Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) { NestPageTitle("Homebrew Store + Manager",Modifier.weight(1f)); TextButton(onClick={toolsExpanded=!toolsExpanded}) { Text("⋮") } }
     LazyVerticalGrid(columns=if(grid) GridCells.Adaptive(150.dp) else GridCells.Fixed(1),modifier=Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(6.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
@@ -486,6 +501,23 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
             Column(verticalArrangement=Arrangement.spacedBy(2.dp)) {
                 OutlinedTextField(value=query,onValueChange={query=it},label={Text("Search homebrew")},singleLine=true,modifier=Modifier.fillMaxWidth(),trailingIcon={if(query.isNotEmpty()) TextButton(onClick={query=""}) { Text("Clear") }})
                 Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) { Box { OutlinedButton(onClick={categoryMenu=true}) { Text(if(category=="All") "All categories ▾" else "$category ▾") }; DropdownMenu(expanded=categoryMenu,onDismissRequest={categoryMenu=false}) { (listOf("All")+entries.map { it.category }.distinct().sorted()).forEach { item -> DropdownMenuItem(text={Text(item)},onClick={category=item;categoryMenu=false}) } } }; Spacer(Modifier.weight(1f)); Text("${shown.size} matching projects",style=MaterialTheme.typography.labelMedium) }
+                Box {
+                    OutlinedButton(onClick = { sortMenu = true }) { Text("Sort · ${sort.label}") }
+                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                        CatalogSort.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = { sortName = option.name; sortMenu = false }
+                            )
+                        }
+                    }
+                }
+                if (sort != CatalogSort.NAME) {
+                    val detail = if (sort == CatalogSort.TRENDING && shown.none { snapshot.metrics[CatalogMetrics.key(it.repository)]?.starGain != null })
+                        "Trending needs two daily star snapshots."
+                    else sort.detail
+                    Text(detail, style = MaterialTheme.typography.bodySmall)
+                }
                 Text("Connect to Switch 2 FTP before installing apps.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 if(toolsExpanded) {
                     CatalogSchedulePanel()
@@ -530,12 +562,13 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
         items(shown,key={it.repository.ifBlank { it.name }.lowercase(java.util.Locale.ROOT)}) { entry ->
             val key=entry.repository.lowercase(java.util.Locale.ROOT)
             val installed=recorded[key].orEmpty()
-            val seen=CatalogSchedule.prefs(context).getString("latest:"+key,"").orEmpty()
+            val seen = snapshot.metrics[key]?.tag.orEmpty()
+                .ifBlank { CatalogSchedule.prefs(context).getString("latest:" + key, "").orEmpty() }
             OutlinedCard(onClick={details=entry},colors=CardDefaults.outlinedCardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerHigh),border=androidx.compose.foundation.BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.fillMaxWidth().padding(10.dp).heightIn(min=108.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                     val tint=when(entry.category.lowercase()) { "emulation" -> androidx.compose.ui.graphics.Color(0xFFC084FC); "games" -> androidx.compose.ui.graphics.Color(0xFF54E6A6); "tools" -> androidx.compose.ui.graphics.Color(0xFF60A5FA); else -> MaterialTheme.colorScheme.tertiary }
                     Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) { Text(when(entry.category.lowercase()) { "emulation" -> "🕹"; "games" -> "🎮"; "tools" -> "⚙"; "streaming" -> "▣"; "media" -> "♫"; else -> "◆" },color=tint); Text(entry.category.uppercase(),color=tint,style=MaterialTheme.typography.labelMedium) }
-                    Text(if(seen.isNotBlank()) "Release: "+seen else "Release not checked",style=MaterialTheme.typography.labelSmall)
+                    if (seen.isNotBlank()) Text("Release: $seen", style = MaterialTheme.typography.labelSmall)
                     Text(entry.name,style=MaterialTheme.typography.titleMedium,maxLines=2,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     Text(entry.category+" • "+entry.source,style=MaterialTheme.typography.labelSmall)
                     if(installed.isNotEmpty()) Text("Recorded installed",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.labelMedium)
