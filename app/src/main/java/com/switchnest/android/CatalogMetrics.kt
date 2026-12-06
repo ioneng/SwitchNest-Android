@@ -115,7 +115,7 @@ internal object CatalogMetrics {
         runCatching {
             val since = Instant.ofEpochMilli(now).minus(30, ChronoUnit.DAYS)
             val commits = batches.flatMap { batch ->
-                val items = search("commits", batch, "committer-date:>=$since fork:true", "&sort=committer-date&order=desc")
+                val items = search("commits", batch, "committer-date:>=$since", "&sort=committer-date&order=desc")
                 (0 until items.length()).mapNotNull { i ->
                     val row = items.getJSONObject(i)
                     val repo = key(row.optJSONObject("repository")?.optString("full_name").orEmpty())
