@@ -7,6 +7,7 @@ import javax.net.ssl.HttpsURLConnection
 data class ReleaseAsset(val name: String, val size: Long, val url: String, val digest: String = "")
 data class HomebrewRelease(val tag: String, val published: String, val notes: String, val assets: List<ReleaseAsset>, val prerelease: Boolean = false)
 object GithubReleases {
+    private val descriptions = android.util.LruCache<String, String>(32)
     private data class Cached(val release: HomebrewRelease, val time: Long)
     private val cache = object : LinkedHashMap<String, Cached>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Cached>?): Boolean = size > 32
@@ -18,18 +19,27 @@ object GithubReleases {
         synchronized(this) {
             cache[key]?.let { if (!force && android.os.SystemClock.elapsedRealtime() - it.time < 600000) return it.release }
         }
-        val release = parse(request(repo, "/latest"))
+        val release = parse(request(repo, "/releases/latest"))
         synchronized(this) { cache[key] = Cached(release, android.os.SystemClock.elapsedRealtime()) }
         return release
     }
     fun history(repo: String, page: Int): List<HomebrewRelease> {
         require(page in 1..100)
-        val array = org.json.JSONArray(request(repo, "?per_page=10&page=$page"))
+        val array = org.json.JSONArray(request(repo, "/releases?per_page=10&page=$page"))
         return (0 until array.length()).map { array.getJSONObject(it) }.filter { !it.optBoolean("draft") }.map { parse(it.toString()) }
     }
-    private fun request(repo: String, suffix: String): String {
+    fun description(repo: String): String {
+        val key = repo.lowercase(java.util.Locale.ROOT)
+        descriptions.get(key)?.let { return it }
+        val description = (JSONObject(request(repo, "", "Repository unavailable")).opt("description") as? String)
+            ?.trim()?.take(500).orEmpty()
+        descriptions.put(key, description)
+        return description
+    }
+
+    private fun request(repo: String, suffix: String, missing: String = "No public stable release found"): String {
         require(HomebrewCatalog.validRepository(repo))
-        val connection = NetworkRoutes.internet(URL("https://api.github.com/repos/$repo/releases$suffix")) as HttpsURLConnection
+        val connection = NetworkRoutes.internet(URL("https://api.github.com/repos/$repo$suffix")) as HttpsURLConnection
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 8000
         connection.readTimeout = 12000
@@ -40,7 +50,7 @@ object GithubReleases {
             val code = connection.responseCode
             when (code) {
                 200 -> Unit
-                404 -> error("No public stable release found")
+                404 -> error(missing)
                 403, 429 -> error("GitHub access restricted or rate limit reached. Try again later.")
                 else -> error("GitHub returned HTTP $code")
             }

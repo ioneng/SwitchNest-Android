@@ -272,12 +272,26 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
     var toolsExpanded by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf<HomebrewEntry?>(null) }
     details?.let { entry ->
+        val canOpenRepository = HomebrewCatalog.validRepository(entry.repository)
+        var description by remember(entry.repository) { mutableStateOf<String?>(null) }
+        LaunchedEffect(entry.repository) {
+            if (canOpenRepository) {
+                description = withContext(Dispatchers.IO) {
+                    runCatching { GithubReleases.description(entry.repository) }
+                        .getOrElse { "Repository description unavailable" }
+                }
+            }
+        }
         AlertDialog(onDismissRequest={details=null},title={Text(entry.name)},text={
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Text(entry.category+" • "+entry.source)
                 Text(entry.repository.ifBlank { "Repository not yet identified" })
                 Text("Verify upstream instructions and Switch 2 compatibility before installing.")
-                TextButton(enabled=HomebrewCatalog.validRepository(entry.repository),onClick={runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/"+entry.repository))) }.onFailure { message="No browser available" }}) { Text("Open repository") }
+                if (canOpenRepository) {
+                    Text(description?.ifBlank { "No repository description provided" } ?: "Loading repository description…",
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+                TextButton(enabled=canOpenRepository,onClick={runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/"+entry.repository))) }.onFailure { message="No browser available" }}) { Text("Open repository") }
                 if(entry in custom) TextButton(onClick={custom.remove(entry);save();details=null}) { Text("Remove custom listing") }
             }
         },confirmButton={TextButton(enabled=HomebrewCatalog.validRepository(entry.repository)&&!loading&&download==null&&install==null,onClick={details=null;checkRelease(entry)}) { Text("Browse releases") }},dismissButton={TextButton(onClick={details=null}) { Text("Close") }})
