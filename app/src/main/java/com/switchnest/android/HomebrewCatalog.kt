@@ -443,7 +443,7 @@ fun HomebrewManagerPanel(sourceIp: String, targetIp: String, port: Int, active: 
         }
     }
     if (showSources) AlertDialog(onDismissRequest={showSources=false},title={Text("Community discovery")},text={Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState())) {
-        Text("BrewStore and i2zs listings are unverified. Reddit and Switch2Homebrew are browser-only discovery links.")
+        Text("Unverified community listings come from BrewStore, i2zs, and supported GitHub links in Switch2Homebrew. Reddit links open in your browser.")
         discovered.warnings.forEach { Text(it) }
         TextButton(onClick={runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(CommunityDiscovery.directory))) }}) { Text("Switch2Homebrew directory") }
         TextButton(onClick={runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://www.reddit.com/r/switch2hacks/"))) }}) { Text("r/switch2hacks") }

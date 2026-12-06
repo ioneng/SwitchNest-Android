@@ -10,6 +10,39 @@ class CommunityCatalogTest {
             assertEquals("",CommunityDiscovery.repo(it))
         }
     }
+    @Test fun directoryLinksNormalizeOnlySupportedGitHubRoutes() {
+        val eligible = listOf(
+            "https://github.com/Owner/Project",
+            "https://github.com/Owner/Project/releases/",
+            "https://github.com/Owner/Project/releases/latest",
+            "https://github.com/Owner/Project/releases/tag/v2.0",
+            "https://github.com/Owner/Project/releases/download/v2.0/Switch%20App.nro",
+            "https://github.com/Owner/Project/releases/download/v2.0/game.ZIP"
+        )
+        eligible.forEach { assertEquals(it, "Owner/Project", CommunityDiscovery.directoryRepo(it)) }
+        val ineligible = listOf(
+            "http://github.com/Owner/Project",
+            "https://github.com.evil.example/Owner/Project",
+            "https://user@github.com/Owner/Project",
+            "https://github.com:8443/Owner/Project",
+            "https://github.com/Owner/Project?x=1",
+            "https://github.com/Owner/Project#readme",
+            "https://github.com/Owner/Project/blob/main/README.md",
+            "https://github.com/Owner/Project/releases/download/v2/game.iza",
+            "https://github.com/Owner/Project/releases/tag/%2e%2e",
+            "https://github.com/Owner%2fProject/releases",
+            "https://gitlab.com/Owner/Project"
+        )
+        ineligible.forEach { assertNull(it, CommunityDiscovery.directoryRepo(it)) }
+    }
+
+    @Test fun switch2HomebrewCacheSurvivesIndividualFeedFailure() {
+        val entry = HomebrewEntry("Example", "owner/project", "Games", CommunityDiscovery.directorySource)
+        val old = CommunityDiscovery.Result(listOf(entry), emptyList(), emptyList())
+        val failed = CommunityDiscovery.Result(emptyList(), emptyList(), listOf("Switch2Homebrew unavailable"))
+        assertEquals(listOf(entry), CommunityCache.merge(old, failed).entries)
+    }
+
     @Test fun curatedCatalog() {
         assertEquals(35,HomebrewCatalog.starter.size)
         assertEquals(2,HomebrewCatalog.starter.count { it.repository.isBlank() })

@@ -7,6 +7,8 @@ import org.json.JSONObject
 
 object CommunityDiscovery {
     const val directory = "https://switch2homebrew.com/"
+    private const val directoryCatalog = "${directory}api/catalog"
+    internal const val directorySource = "Switch2Homebrew"
     const val reddit = "https://www.reddit.com/r/switch2hacks/new.json?limit=25"
     const val iz2s = "https://raw.githubusercontent.com/dadadush/switch2-homebrew-catalog/main/catalog/catalog.tsv"
     const val brewstore = "https://raw.githubusercontent.com/HerXayah/brewstore-repo/main/packages.json"
@@ -17,12 +19,54 @@ object CommunityDiscovery {
         val path=u.path.orEmpty().trim('/')
         return if(u.scheme=="https" && u.host=="github.com" && u.userInfo==null && u.port==-1 && u.query==null && u.fragment==null && HomebrewCatalog.validRepository(path)) path else ""
     }
+    internal fun directoryRepo(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        if (uri.scheme != "https" || uri.host != "github.com" || uri.userInfo != null ||
+            uri.port != -1 || uri.query != null || uri.fragment != null) return null
+        val rawParts = uri.rawPath.removePrefix("/").removeSuffix("/").split('/')
+        if (rawParts.size < 2 || rawParts.any { it.isEmpty() }) return null
+        val path = uri.path.removePrefix("/").removeSuffix("/").split('/')
+        if (path.size != rawParts.size || path.any { it == "." || it == ".." || it.any { ch -> ch.isISOControl() || ch == '\\' } }) return null
+        val repository = "${rawParts[0]}/${rawParts[1]}"
+        if (!HomebrewCatalog.validRepository(repository)) return null
+        val releasePath = path.drop(2)
+        return when {
+            releasePath.isEmpty() -> repository
+            releasePath == listOf("releases") || releasePath == listOf("releases", "latest") -> repository
+            releasePath.size == 3 && releasePath.take(2) == listOf("releases", "tag") -> repository
+            releasePath.size == 4 && releasePath.take(2) == listOf("releases", "download") &&
+                (releasePath.last().endsWith(".nro", true) || releasePath.last().endsWith(".zip", true)) -> repository
+            else -> null
+        }
+    }
+
+    internal fun parseDirectory(text: String): List<HomebrewEntry> {
+        val projects = JSONObject(text).getJSONArray("entries")
+        val rows = mutableListOf<HomebrewEntry>()
+        for (i in 0 until projects.length()) {
+            val project = projects.optJSONObject(i) ?: continue
+            val name = project.optString("name").trim().take(100)
+            val links = project.optJSONArray("links") ?: continue
+            if (name.isBlank()) continue
+            val repositories = (0 until links.length())
+                .mapNotNull { links.optJSONObject(it) }
+                .filterNot { it.optString("label").startsWith("Upstream ", ignoreCase = true) }
+                .mapNotNull { directoryRepo(it.optString("url")) }
+                .distinctBy { it.lowercase(java.util.Locale.ROOT) }
+            for (repository in repositories) {
+                val title = if (repositories.size == 1) name else "$name ($repository)".take(100)
+                rows.add(HomebrewEntry(title, repository, category(project.optString("category"), "$name $repository"), directorySource))
+            }
+        }
+        return rows
+    }
+
     fun category(raw:String,name:String):String {
         val s=name.lowercase(java.util.Locale.ROOT)
         if(listOf("moonlight","chiaki","strem").any { s.contains(it) }) return "Streaming"
         return when(raw.trim().lowercase(java.util.Locale.ROOT)) {
-            "tools","tool","utilities","utility","system","file managers","file manager" -> "Tools"
-            "games","game","gaming" -> "Games"
+            "tools","tool","utilities","utility","system","file managers","file manager","development" -> "Tools"
+            "games","game","gaming","ports" -> "Games"
             "emulators","emulator","emulation" -> "Emulation"
             "media","music","audio","video" -> "Media"
             "streaming","stream" -> "Streaming"
@@ -32,7 +76,8 @@ object CommunityDiscovery {
     }
     private fun fetch(url:String):String {
         val u=URI(url)
-        require(u.scheme=="https" && u.host in listOf("raw.githubusercontent.com","www.reddit.com") && u.userInfo==null && u.port==-1)
+        require(u.scheme == "https" && u.userInfo == null && u.port == -1 &&
+            (u.host in listOf("raw.githubusercontent.com", "www.reddit.com") || url == directoryCatalog))
         val c=NetworkRoutes.internet(URL(url)) as HttpsURLConnection
         c.instanceFollowRedirects=false
         c.connectTimeout=5000
@@ -94,6 +139,8 @@ object CommunityDiscovery {
             }
             if(failures>0) warnings.add("BrewStore partially unavailable")
         }.onFailure { warnings.add("BrewStore unavailable") }
+        runCatching { entries.addAll(parseDirectory(fetch(directoryCatalog))) }
+            .onFailure { warnings.add("$directorySource unavailable") }
         runCatching {
             val children=JSONObject(fetch(reddit)).getJSONObject("data").getJSONArray("children")
             for(i in 0 until minOf(children.length(),25)) {

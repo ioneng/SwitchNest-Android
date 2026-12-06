@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object CommunityCache {
-    private val sources = setOf("BrewStore","i2zs")
+    private val sources = setOf("BrewStore", "i2zs", CommunityDiscovery.directorySource)
     data class Snapshot(val result:CommunityDiscovery.Result,val checked:Long)
     private fun empty() = Snapshot(CommunityDiscovery.Result(emptyList(),emptyList(),emptyList()),0)
     fun read(context:Context):Snapshot = runCatching {
