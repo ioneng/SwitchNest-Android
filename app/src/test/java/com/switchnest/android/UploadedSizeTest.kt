@@ -25,6 +25,16 @@ class UploadedSizeTest {
         FtpBrowser.verifyUploadedSize(0, "0", emptyArray(), name) { error("Unexpected readback") }
     }
 
+    @Test fun exactDirectorySizeAvoidsReadbackWhenSizeReturnsZero() {
+        val sent = 23_860_000_000L
+        FtpBrowser.verifyUploadedSize(sent, "0", arrayOf(entry(name, sent)), name) {
+            error("Exact listing already verified size")
+        }
+        assertThrows(IllegalStateException::class.java) {
+            FtpBrowser.verifyUploadedSize(sent, "0", arrayOf(entry(name, sent - 1), entry("other", sent)), name) { 0 }
+        }
+    }
+
     @Test fun rejectsTruncationAndUnidentifiedFiles() {
         assertThrows(IllegalStateException::class.java) {
             FtpBrowser.verifyUploadedSize(42, "41", arrayOf(entry(name, 42)), name) { error("Unexpected readback") }

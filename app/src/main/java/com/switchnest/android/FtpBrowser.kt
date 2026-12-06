@@ -186,10 +186,11 @@ object FtpBrowser {
             entries.any { it.isFile && it.name == "drop civapp here" }
 
     internal fun verifyUploadedSize(sent: Long, sizeReply: String?, directory: Array<FTPFile>, tempName: String, readBackSize: () -> Long) {
-        val remoteSize = sizeReply?.trim()?.toLongOrNull()
-            ?: directory.singleOrNull { it.isFile && it.name == tempName }?.size
+        val listedSize = directory.singleOrNull { it.name == tempName }?.takeIf { it.isFile }?.size
+        val remoteSize = sizeReply?.trim()?.toLongOrNull() ?: listedSize
         check(remoteSize != null && remoteSize >= 0) { "FTP server could not report the temporary file size after upload ($sent bytes sent)" }
         if (remoteSize == 0L && sent > 0) {
+            if (listedSize == sent) return
             val received = readBackSize()
             check(received == sent) { "Uploaded size mismatch: sent $sent bytes, read back $received" }
         } else {
