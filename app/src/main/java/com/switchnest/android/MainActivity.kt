@@ -4,17 +4,17 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.wifi.WifiManager
+import android.net.ConnectivityManager
+import android.net.LinkAddress
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.NetworkInterface
-import java.net.Inet4Address
-import java.net.DatagramSocket
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -89,9 +89,6 @@ class MainActivity : ComponentActivity() {
 }
 @Composable
 fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnostics: String, checking: Boolean, checkNetwork: () -> Unit, checkFtp: (String, Int) -> Unit, dnsStatus: String, startDns: (String) -> Unit, stopDns: () -> Unit, detectedEndpoint: Pair<String, Int>?, hotspotIp: String, discover: () -> Unit, detectHotspot: () -> Unit, httpStatus: String, startHttp: () -> Unit, stopHttp: () -> Unit, themeMode: NestThemeMode, changeTheme: (NestThemeMode) -> Unit) {
-    var ip by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf("1337") }
-    var reconnect by remember { mutableIntStateOf(0) }
     var discoveryRequested by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val endpointPrefs = remember { context.getSharedPreferences("last_ftp", Context.MODE_PRIVATE) }
@@ -107,12 +104,6 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
         addressInput = host
         portInput = number.toString()
     }
-    fun connectTo(host: String, number: Int) {
-        fillAddress(host, number)
-        ip = host
-        port = number.toString()
-        reconnect++
-    }
     fun rememberConnection(host: String, number: Int) {
         val updated = FtpAddressHistory.record(history, host, number)
         if (updated != history) {
@@ -123,55 +114,87 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
     val modePrefs=remember { context.getSharedPreferences("connection_mode",0) }
     var external by remember { mutableStateOf(modePrefs.getBoolean("pc_hotspot",false)) }
     var modeSettings by rememberSaveable { mutableStateOf(false) }
-    var externalIp by remember { mutableStateOf("") }
+    var wifiLink by remember { mutableStateOf<Pair<Network, LinkAddress>?>(null) }
     var externalChecking by remember { mutableStateOf(false) }
     var externalMessage by remember { mutableStateOf("") }
-    val scope=rememberCoroutineScope()
-    val cm=remember { context.getSystemService(android.net.ConnectivityManager::class.java) }
-    fun wifiAddress(): java.net.InterfaceAddress? {
-        val addresses=cm.allNetworks.filter { cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)==true }.flatMap { cm.getLinkProperties(it)?.linkAddresses.orEmpty() }.filter { it.address is Inet4Address && it.address.isSiteLocalAddress && it.prefixLength in 24..30 }
-        val address=addresses.singleOrNull() ?: return null
-        return HotspotDiscovery.interfaces().map { it.second }.singleOrNull { it.address==address.address && it.networkPrefixLength.toInt()==address.prefixLength }
-    }
-    LaunchedEffect(external) {
-        while(external) {
-            externalIp=runCatching { wifiAddress()?.address?.hostAddress.orEmpty() }.getOrDefault("")
-            kotlinx.coroutines.delay(2000)
+    val scope = rememberCoroutineScope()
+    val cm = remember { context.getSystemService(ConnectivityManager::class.java) }
+    DisposableEffect(cm) {
+        val links = mutableMapOf<Network, LinkAddress>()
+        fun selectWifi() {
+            val network = cm.activeNetwork?.takeIf(links::containsKey) ?: links.keys.firstOrNull()
+            wifiLink = network?.let { it to links.getValue(it) }
         }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                val link = properties.linkAddresses.firstOrNull { FtpBrowser.isLocalIpv4(it.address) }
+                if (link == null) links.remove(network) else links[network] = link
+                selectWifi()
+            }
+            override fun onLost(network: Network) {
+                links.remove(network)
+                selectWifi()
+            }
+        }
+        cm.registerNetworkCallback(
+            NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+            callback,
+            Handler(Looper.getMainLooper()),
+        )
+        onDispose { cm.unregisterNetworkCallback(callback) }
     }
-    val ftpSource=if(external) externalIp else hotspotIp
-    val ftpActive=if(external) externalIp.isNotBlank() && hotspot.state==HotspotState.OFF else hotspot.state==HotspotState.ACTIVE
-    var ftpConnected by remember(ftpSource,ip,port,ftpActive) { mutableStateOf(false) }
+    val useWifi = hotspot.state == HotspotState.OFF || hotspot.state == HotspotState.ERROR
+    val wifiRoute = if (useWifi) wifiLink else null
+    val externalIp = wifiRoute?.second?.address?.hostAddress.orEmpty()
+    val ftpSource = if (useWifi) externalIp else if (!external && hotspot.state == HotspotState.ACTIVE) hotspotIp else ""
+    val ftpActive = ftpSource.isNotBlank()
+    var ip by remember(ftpSource, wifiRoute, external) { mutableStateOf("") }
+    var port by remember(ftpSource, wifiRoute, external) { mutableStateOf("1337") }
+    var reconnect by remember(ftpSource, wifiRoute, external) { mutableIntStateOf(0) }
+    fun connectTo(host: String, number: Int) {
+        fillAddress(host, number)
+        ip = host
+        port = number.toString()
+        reconnect++
+    }
+    val latestUseWifi by rememberUpdatedState(useWifi)
+    var ftpConnected by remember(ftpSource, wifiRoute, ip, port, ftpActive) { mutableStateOf(false) }
     fun findFtp() {
-        if(!external) { discoveryRequested=true;discover();return }
-        if(externalChecking || !ftpActive) return
-        externalChecking=true
-        externalMessage="Searching Wi-Fi subnet..."
-        val sourceSnapshot=externalIp
-        val current=addressInput to (portInput.toIntOrNull() ?: 1337)
-        val cached=lastEndpoint
+        if (!ftpActive) return
+        if (!useWifi) { discoveryRequested = true; discover(); return }
+        if (externalChecking) return
+        val route = wifiRoute ?: return
+        val source = route.second.address
+        externalChecking = true
+        externalMessage = "Searching Wi-Fi subnet…"
+        val current = addressInput to (portInput.toIntOrNull() ?: 1337)
+        val cached = lastEndpoint
         scope.launch {
-            val result=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching {
-                val iface=wifiAddress() ?: error("Wi-Fi interface unavailable")
-                val source=iface.address
-                check(source.hostAddress==sourceSnapshot && NetworkRoutes.wifi(source)!=null) { "Wi-Fi network changed" }
-                val hosts=HotspotDiscovery.hosts(source.address,iface.networkPrefixLength.toInt()).map { java.net.InetAddress.getByAddress(it).hostAddress }.toSet()
-                fun verify(address:String, number:Int): Boolean = address in hosts && number in 1..65535 && runCatching {
-                    FtpBrowser.list(source,java.net.InetAddress.getByName(address),number,"/")
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching {
+                check(NetworkRoutes.wifi(source) == route.first) { "Wi-Fi network changed" }
+                val iface = HotspotDiscovery.interfaces().map { it.second }.firstOrNull {
+                    it.address == source && it.networkPrefixLength.toInt() == route.second.prefixLength
+                } ?: error("Automatic discovery is unavailable on this Wi-Fi network. Enter the FTP address manually.")
+                val hosts = HotspotDiscovery.hosts(source.address, route.second.prefixLength)
+                    .map { InetAddress.getByAddress(it).hostAddress }.toSet()
+                fun verify(address: String, number: Int): Boolean = address in hosts && number in 1..65535 && runCatching {
+                    FtpBrowser.list(source, InetAddress.getByName(address), number, "/")
                 }.isSuccess
-                val preferred=listOfNotNull(current,cached).distinct().firstOrNull { verify(it.first,it.second) }
-                if(preferred!=null) listOf(preferred) else HotspotDiscovery.findEndpoints(iface) { true }.filter { verify(it.first,it.second) }
+                val preferred = listOfNotNull(current, cached).distinct().firstOrNull { verify(it.first, it.second) }
+                if (preferred != null) listOf(preferred) else HotspotDiscovery.findEndpoints(iface) { true }
+                    .filter { verify(it.first, it.second) }
             } }
-            if(external && externalIp==sourceSnapshot) {
-                val found=result.getOrDefault(emptyList())
-                if(found.size==1) {
-                    val (address,number)=found.single()
+            if (latestUseWifi && wifiLink == route) {
+                val found = result.getOrDefault(emptyList())
+                if (found.size == 1) {
+                    val (address, number) = found.single()
                     connectTo(address, number)
                     rememberConnection(address, number)
-                    externalMessage="FTP login verified via Wi-Fi"
-                } else externalMessage=result.exceptionOrNull()?.message ?: if(found.isEmpty()) "No FTP server found" else "Multiple FTP servers found; enter IP manually"
+                    externalMessage = "FTP login verified via Wi-Fi"
+                } else externalMessage = result.exceptionOrNull()?.message
+                    ?: if (found.isEmpty()) "No FTP server found" else "Multiple FTP servers found; enter IP manually"
             }
-            externalChecking=false
+            externalChecking = false
         }
     }
     val center=remember { TransferCenterState(context.applicationContext) }
@@ -183,16 +206,16 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
             center.history.forEach { Text(it,style=MaterialTheme.typography.bodySmall);HorizontalDivider() }
         }
     },confirmButton={TextButton(onClick={showTransferHistory=false}) { Text("Close") }},dismissButton={TextButton(enabled=!center.running,onClick={center.clear()}) { Text("Clear history") }})
-    LaunchedEffect(ftpSource,external) { ip = "" }
+    LaunchedEffect(wifiRoute) { externalMessage = "" }
     LaunchedEffect(checking, detectedEndpoint, discoveryRequested) {
         if (discoveryRequested && !checking) {
-            detectedEndpoint?.let { (host, number) ->
+            detectedEndpoint?.takeIf { !useWifi && ftpActive }?.let { (host, number) ->
                 connectTo(host, number)
             }
             discoveryRequested = false
         }
     }
-    LaunchedEffect(hotspot.state) { if (hotspot.state == HotspotState.ACTIVE) detectHotspot() else if(!external) { ip = "" } }
+    LaunchedEffect(hotspot.state) { if (hotspot.state == HotspotState.ACTIVE) detectHotspot() }
     val prefs = context.getSharedPreferences("hotspot", Context.MODE_PRIVATE)
     var direct by remember { mutableStateOf(prefs.getBoolean("direct", true)) }
     var ssid by remember { mutableStateOf(prefs.getString("ssid", "DIRECT-SN-SwitchNest").orEmpty()) }
@@ -259,7 +282,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 Text("External SwitchNest Hotspot",style=MaterialTheme.typography.titleMedium)
                 Text(if(ftpActive) "Wi-Fi address: $externalIp" else "Connect to your PC SwitchNest Wi-Fi first.")
                 Text("Verify the PC hotspot blocks console internet access. Keep mobile data enabled for homebrew downloads.")
-                Text(if(ftpConnected) "FTP connected via Wi-Fi" else externalMessage)
+                if (ftpConnected) Text("FTP connected via Wi-Fi")
             } }
             if(!external) Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(20.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(10.dp)) {
@@ -291,7 +314,11 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                     FtpServerReminder()
                     Button(onClick={findFtp()},enabled=ftpActive && canEdit,modifier=Modifier.fillMaxWidth()) { Text(if(checking || externalChecking) "Checking…" else "Find My Switch IP") }
                     val inputPort = portInput.toIntOrNull()
-                    OutlinedButton(enabled=ftpActive && canEdit && addressInput.isNotBlank() && inputPort != null && inputPort in 1..65535,onClick={
+                    val addressValid = FtpBrowser.localAddress(addressInput.trim()) != null
+                    if (useWifi && !external) {
+                        Text(if (ftpActive) "FTP available over Wi-Fi" else "Connect to Wi-Fi or start the hotspot", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(enabled=ftpActive && canEdit && addressValid && inputPort != null && inputPort in 1..65535,onClick={
                         inputPort?.let { connectTo(addressInput.trim(), it) }
                     }) { Text("Check FTP connection") }
                     if (ftpConnected && addressInput.trim() == ip && inputPort == port.toIntOrNull()) {
@@ -299,10 +326,11 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                     } else if (addressInput.isNotBlank()) {
                         Text("FTP connection not verified", color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
                     }
-                    if (!external && !checking && (diagnostics.startsWith("FTP candidates:") || diagnostics.startsWith("No FTP server found"))) {
+                    if (useWifi && externalMessage.isNotBlank()) Text(externalMessage, style = MaterialTheme.typography.bodySmall)
+                    if (!useWifi && !checking && (diagnostics.startsWith("FTP candidates:") || diagnostics.startsWith("No FTP server found"))) {
                         Text(diagnostics, style = MaterialTheme.typography.bodySmall)
                     }
-                    if (ftpActive && addressInput.isNotBlank() && inputPort != null && inputPort in 1..65535) {
+                    if (ftpActive && addressValid && inputPort != null && inputPort in 1..65535) {
                         val selected = addressInput.trim() == ip && inputPort == port.toIntOrNull()
                         OutlinedButton(enabled = selected || canEdit, onClick = {
                             if (!selected) connectTo(addressInput.trim(), inputPort)
@@ -354,7 +382,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                     Column(Modifier.fillMaxSize().padding(12.dp)) {
                         val testedHost = ip
                         val testedPort = port.toIntOrNull() ?: 0
-                        key(ftpSource, testedHost, testedPort, ftpActive) {
+                        key(ftpSource, wifiRoute, testedHost, testedPort, ftpActive) {
                             FtpBrowserPanel(ftpSource, testedHost, testedPort, ftpActive, ::connectTo, {findFtp()},
                                 checking || externalChecking, center, { connected ->
                                     ftpConnected = connected
@@ -428,7 +456,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
             SettingsSection("Troubleshooting","Connection help and common issues",helpSettings,{helpSettings=!helpSettings}) {
                 Text("Keep Wi-Fi enabled. If Wi-Fi Direct fails, stop the hotspot and try AndroidShare.")
                 Text("Verify internet isolation using a test client before connecting your console.")
-                Text("If FTP discovery fails, check that the Switch 2 FTP server is running and both devices use the same hotspot.")
+                Text("If FTP discovery fails, check that the Switch 2 FTP server is running and both devices are on the same Wi-Fi subnet. You can enter the address manually for a routed local network.")
                 TextButton(onClick={guide=true;tab=0}) { Text("Open connection guide") }
             }
             Text("Transfers",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)

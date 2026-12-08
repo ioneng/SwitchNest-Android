@@ -135,8 +135,31 @@ object FtpBrowser {
         check(ok) { "FTP operation rejected: ${client.replyCode}" }
     }
 
+    internal fun isLocalIpv4(address: InetAddress): Boolean =
+        address is java.net.Inet4Address && (address.isSiteLocalAddress || address.isLinkLocalAddress)
+
+    internal fun localAddress(value: String): InetAddress? {
+        val parts = value.split('.')
+        if (parts.size != 4 || parts.any { it.length !in 1..3 || it.any { ch -> ch !in '0'..'9' } || it.toInt() > 255 }) return null
+        return InetAddress.getByAddress(parts.map { it.toInt().toByte() }.toByteArray()).takeIf(::isLocalIpv4)
+    }
+
+    internal fun endpoints(sourceIp: String, targetIp: String): Pair<InetAddress, InetAddress> {
+        val source = requireNotNull(localAddress(sourceIp)) { "Local network interface unavailable" }
+        val target = requireNotNull(localAddress(targetIp)) { "Enter a private or link-local IPv4 address" }
+        require(source != target) { "Enter the FTP server address, not this phone's address" }
+        if (NetworkRoutes.wifi(source) == null) {
+            val iface = HotspotDiscovery.interfaces().firstOrNull { it.second.address == source }?.second
+                ?: error("Local network interface unavailable")
+            require(HotspotDiscovery.hosts(source.address, iface.networkPrefixLength.toInt()).any { it.contentEquals(target.address) }) {
+                "Target outside hotspot subnet"
+            }
+        }
+        return source to target
+    }
+
     @Synchronized private fun <T> session(source: InetAddress, target: InetAddress, port: Int, action: (FTPClient) -> T): T {
-        require(source.isSiteLocalAddress && target.isSiteLocalAddress && port in 1..65535) { "FTP requires private IPv4 endpoints and a valid port" }
+        require(isLocalIpv4(source) && isLocalIpv4(target) && port in 1..65535) { "FTP requires local IPv4 endpoints and a valid port" }
         val client = FTPClient()
         NetworkRoutes.wifi(source)?.let { client.setSocketFactory(it.socketFactory) }
         client.bufferSize = 65536
@@ -282,7 +305,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     val scope = rememberCoroutineScope()
     var remotePath by remember(sourceIp, targetIp, port, active) { mutableStateOf("/") }
     var remote by remember(sourceIp, targetIp, port, active) { mutableStateOf(emptyList<BrowserEntry>()) }
-    var status by remember(sourceIp, targetIp, port, active) { mutableStateOf("Connect hotspot and find Switch FTP first") }
+    var status by remember(sourceIp, targetIp, port, active) { mutableStateOf(if (active) "Enter the Switch FTP address in Connections" else "Connect to Wi-Fi or start the hotspot") }
     var busy by remember(sourceIp, targetIp, port, active) { mutableStateOf(false) }
     var tree by remember { mutableStateOf<Uri?>(null) }
     var localPath by remember { mutableStateOf(emptyList<String>()) }
@@ -328,18 +351,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
         local = result.getOrDefault(emptyList())
         localStatus = result.fold({ "${it.size} entries" }, { it.message ?: "Cannot open folder" })
     }
-    fun endpoints(): Pair<InetAddress, InetAddress> {
-        fun ipv4(value: String): InetAddress {
-            val parts = value.split('.')
-            require(parts.size == 4 && parts.all { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' } && (it.toIntOrNull() ?: -1) in 0..255 })
-            return InetAddress.getByAddress(parts.map { it.toInt().toByte() }.toByteArray())
-        }
-        val source = ipv4(sourceIp)
-        val target = ipv4(targetIp)
-        val iface = NetworkInterfaceLookup.find(source) ?: error("Hotspot interface unavailable")
-        require(HotspotDiscovery.hosts(source.address, iface.networkPrefixLength.toInt()).any { it.contentEquals(target.address) }) { "Target outside hotspot subnet" }
-        return source to target
-    }
+    fun endpoints() = FtpBrowser.endpoints(sourceIp, targetIp)
     var pending by remember { mutableStateOf<Pair<BrowserEntry, Boolean>?>(null) }
     var loadedPath by remember { mutableStateOf<String?>(null) }
     var storage by remember { mutableIntStateOf(0) }
@@ -653,8 +665,7 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
             FtpServerReminder()
             TextButton(enabled=navigationAllowed && active && !checking && !center.running,onClick={showProfiles=false;discover()}) { Text("Find My Switch IP") }
             val number=portInput.toIntOrNull()
-            val parts=addressInput.trim().split('.')
-            val valid=parts.size==4 && parts.all { it.isNotEmpty() && it.all { c->c in '0'..'9' } && (it.toIntOrNull() ?: -1) in 0..255 }
+            val valid = FtpBrowser.localAddress(addressInput.trim()) != null
             Button(enabled=navigationAllowed && active && !center.running && valid && number!=null && number in 1..65535,onClick={showProfiles=false;if(addressInput.trim()==targetIp && number==port) load("/") else selectProfile(addressInput.trim(),number!!)}) { Text("Connect") }
             OutlinedButton(enabled=navigationAllowed && !center.running && targetIp.isNotBlank(),onClick={showProfiles=false;loadedPath=null;remote=emptyList();selectProfile("",port)},colors=ButtonDefaults.outlinedButtonColors(contentColor=MaterialTheme.colorScheme.error)) { Text("Disconnect") }
         }
@@ -854,10 +865,6 @@ fun FtpBrowserPanel(sourceIp: String, targetIp: String, port: Int, active: Boole
     },confirmButton={TextButton(onClick={showQueue=false}){Text("Close")}})
 
 }
-private object NetworkInterfaceLookup {
-    fun find(address: InetAddress) = HotspotDiscovery.interfaces().firstOrNull { it.second.address == address }?.second
-}
-
 @Composable
 private fun TransferMonitorPanel(task: TransferMonitor) {
     var bytes by remember(task) { mutableLongStateOf(0L) }

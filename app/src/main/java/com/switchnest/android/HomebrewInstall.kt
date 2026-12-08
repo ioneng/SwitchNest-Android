@@ -1,7 +1,6 @@
 package com.switchnest.android
 
 import java.io.File
-import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -28,23 +27,12 @@ object HomebrewInstall {
         require(files.map { it.second.lowercase(java.util.Locale.ROOT) }.distinct().size == files.size) { "Duplicate destination paths" }
         return files.sortedBy { it.second }
     }
-    fun endpoints(sourceIp: String, targetIp: String): Pair<InetAddress,InetAddress> {
-        fun ip(value: String): InetAddress {
-            val parts = value.split('.')
-            require(parts.size == 4 && parts.all { it.matches(Regex("[0-9]{1,3}")) && it.toInt() in 0..255 })
-            return InetAddress.getByAddress(parts.map { it.toInt().toByte() }.toByteArray())
-        }
-        val source = ip(sourceIp)
-        val target = ip(targetIp)
-        val iface = HotspotDiscovery.interfaces().firstOrNull { it.second.address == source }?.second ?: error("Hotspot interface unavailable")
-        require(HotspotDiscovery.hosts(source.address, iface.networkPrefixLength.toInt()).any { it.contentEquals(target.address) }) { "Target outside hotspot subnet" }
-        return source to target
-    }
+    fun endpoints(sourceIp: String, targetIp: String) = FtpBrowser.endpoints(sourceIp, targetIp)
     fun install(root: File, sourceIp: String, targetIp: String, port: Int, progress: InstallProgress, active: () -> Boolean) = FtpBrowser.exclusive {
         val (source,target) = endpoints(sourceIp,targetIp)
         require(port in 1..65535)
         val files = plan(root)
-        fun checkActive() { progress.check(); check(active()) { "Hotspot changed or stopped" } }
+        fun checkActive() { progress.check(); check(active()) { "FTP network changed" } }
         val directories = mutableSetOf("/")
         fun ensureDirectory(path: String) {
             var current = "/"
