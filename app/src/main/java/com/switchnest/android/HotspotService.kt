@@ -55,10 +55,11 @@ class HotspotService : Service() {
             val token = generation
             val oldIp = hotspotIp
             detectHotspotIp()
-            if (proxy != null && (oldIp != hotspotIp || !proxyNetworkAvailable())) {
-                stopProxy("Proxy stopped because the network changed")
+            val listenerAddressChanged = http?.let { it.address.hostAddress != hotspotIp } == true
+            if (proxyActive && (listenerAddressChanged || !proxyNetworkAvailable())) {
+                stopProxy("Filtered internet turned off because the network changed")
             }
-            if (oldIp != hotspotIp) {
+            if (oldIp != hotspotIp || listenerAddressChanged) {
                 detectedEndpoint = null
                 stopHttp()
                 stopDns()
@@ -248,20 +249,22 @@ class HotspotService : Service() {
         private set
     var checking by mutableStateOf(false)
         private set
-    private var http: LocalHttpTest? = null
+    private var http: FilteredProxy? = null
     var httpStatus by mutableStateOf("Local HTTP test stopped")
         private set
     private val refreshHttp = object : Runnable {
         override fun run() {
             val test = http ?: return
             if (!test.isRunning()) { startHttp(); return }
-            httpStatus = "Open http://$hotspotIp:${test.port}/ on connected client. ${if (test.port == 80) "Standard HTTP port available" else "Local-only compatibility proxy"}\nResponses written: ${test.requests.get()}\nLast client: ${test.lastClient}\nReceived: ${test.received.get()} bytes; sent: ${test.sent.get()} bytes\nLast HTTP error: ${test.lastError}"
+            val stats = test.local
+            httpStatus = "Open http://$hotspotIp:${FilteredProxy.PORT}/ on a connected client.\nLocal replies: ${stats.requests.get()}\nLast client: ${stats.lastClient}\nReceived: ${stats.received.get()} bytes, sent: ${stats.sent.get()} bytes\nLast HTTP error: ${stats.lastError}"
             ticker.postDelayed(this, 1000)
         }
     }
     fun pauseHttp() { httpWanted = false; stopHttp() }
     fun resumeHttp() { httpWanted = true; startHttp() }
     fun stopHttp() {
+        if (proxyActive) stopProxy()
         ticker.removeCallbacks(refreshHttp)
         http?.close()
         http = null
@@ -271,17 +274,18 @@ class HotspotService : Service() {
         if (ui.state != HotspotState.ACTIVE) return
         stopHttp()
         try {
-            val address = candidates().singleOrNull()?.address ?: error("Unique hotspot address unavailable")
+            val iface = candidates().singleOrNull() ?: error("Unique hotspot address unavailable")
+            val address = iface.address as Inet4Address
             hotspotIp = address.hostAddress.orEmpty()
             if (diagnostics.startsWith("Unique hotspot IPv4")) diagnostics = "Hotspot IPv4 detected: $hotspotIp"
-            val test = LocalHttpTest(address, 8080).apply { start() }
+            val test = FilteredProxy(address, iface.networkPrefixLength.toInt(), proxyDebugLog).apply { start() }
             http = test
             refreshHttp.run()
         } catch (e: Exception) { httpStatus = "HTTP test unavailable: ${e.message}" }
     }
-    private var proxy by mutableStateOf<FilteredProxy?>(null)
-    val proxyActive get() = proxy != null
-    var proxyStatus by mutableStateOf("Proxy off")
+    var proxyActive by mutableStateOf(false)
+        private set
+    var proxyStatus by mutableStateOf("Filtered internet is off")
         private set
 
     private fun proxyInterface(): InterfaceAddress {
@@ -298,7 +302,7 @@ class HotspotService : Service() {
     }
 
     private fun proxyNetworkAvailable(): Boolean =
-        proxy?.isAvailable() == true && runCatching { proxyInterface() }.isSuccess
+        http?.internetAvailable() == true && runCatching { proxyInterface() }.isSuccess
 
     fun startProxy(rules: String) {
         if (proxyActive) return
@@ -309,20 +313,23 @@ class HotspotService : Service() {
             val upstream = NetworkRoutes.proxyUpstream(interfaceName)
             val lan = NetworkRoutes.proxyLan(interfaceName)
             check(upstream != null || lan != null) { "No Wi-Fi or validated internet connection" }
-            val address = link.address as Inet4Address
-            val server = FilteredProxy(address, link.networkPrefixLength.toInt(), interfaceName, upstream, lan, allowlist, proxyDebugLog)
-            server.start()
-            proxy = server
-            proxyStatus = "Proxy address ${address.hostAddress}:${FilteredProxy.PORT}"
+            if (http?.isRunning() != true || http?.address != link.address) {
+                httpWanted = true
+                startHttp()
+            }
+            val server = checkNotNull(http?.takeIf { it.address == link.address }) { "Hotspot proxy unavailable" }
+            server.enableInternet(FilteredProxy.InternetAccess(interfaceName, upstream, lan, allowlist))
+            proxyActive = true
+            proxyStatus = "Filtered internet is on"
             getSharedPreferences("filtered_proxy", MODE_PRIVATE).edit().putString("allowlist", rules).apply()
         } catch (e: Exception) {
-            stopProxy(e.message ?: "Unable to start the proxy")
+            stopProxy(e.message ?: "Unable to turn on filtered internet")
         }
     }
 
-    fun stopProxy(status: String = "Proxy off") {
-        proxy?.close()
-        proxy = null
+    fun stopProxy(status: String = "Filtered internet is off") {
+        http?.disableInternet()
+        proxyActive = false
         proxyStatus = status
     }
 

@@ -361,11 +361,10 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                             Text("The first connection test may fail. Continue until you see Change Settings (network settings).",color=MaterialTheme.colorScheme.tertiary)
                             HorizontalDivider()
                             Text("3. Configure network settings",style=MaterialTheme.typography.titleMedium)
-                            val proxyPort = if (HotspotService.instance?.proxyActive == true) FilteredProxy.PORT else 8080
                             Text("Select Change Settings and enter these values:")
                             Card(Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                                    listOf("IP address" to "Automatic","DNS" to "Automatic","Proxy settings" to "On","Server" to hotspotIp.ifEmpty { "Start hotspot first" },"Port" to proxyPort.toString(),"Authentication" to "Off").forEach { (label,value) ->
+                                    listOf("IP address" to "Automatic","DNS" to "Automatic","Proxy settings" to "On","Server" to hotspotIp.ifEmpty { "Start hotspot first" },"Port" to FilteredProxy.PORT.toString(),"Authentication" to "Off").forEach { (label,value) ->
                                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                             Text(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
                                             Text(value,color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.bodyMedium)
@@ -447,7 +446,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 }
                 if(!canChange) Text("Stop the hotspot and finish active transfers or discovery before changing mode.",style=MaterialTheme.typography.bodySmall)
             }
-            FilteredProxySettings(direct, hotspot.state)
+            FilteredProxySettings(direct, hotspot.state, hotspotIp)
             SettingsSection("Advanced diagnostics","Manual FTP and network tools",advanced,{advanced=!advanced}) {
                 Text(hotspot.message)
                 Text("Gateway: "+hotspotIp.ifEmpty { "Not detected" })
@@ -491,15 +490,16 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
 }
 
 @Composable
-private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState) {
+private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState, hotspotIp: String) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("filtered_proxy", Context.MODE_PRIVATE) }
     var rules by rememberSaveable { mutableStateOf(prefs.getString("allowlist", ProxyAllowlist.defaultRules).orEmpty()) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val service = HotspotService.instance
     val running = service?.proxyActive == true
-    SettingsSection("Filtered internet", if (running) "Proxy running" else "Proxy off", expanded, { expanded = !expanded }) {
-        Text("On the Switch, set the HTTP proxy to the address and port shown below. The proxy allows HTTPS connections to listed names and IP addresses. Private addresses use the phone’s Wi-Fi.")
+    SettingsSection("Filtered internet", if (running) "On" else "Off", expanded, { expanded = !expanded }) {
+        Text("Use port ${FilteredProxy.PORT} in the Switch’s proxy settings. Turning on filtered internet allows HTTPS connections to entries on the allowlist.")
+        if (hotspotIp.isNotBlank()) Text("Proxy address ${hotspotIp}:${FilteredProxy.PORT}")
         OutlinedTextField(
             value = rules,
             onValueChange = { if (it.length <= 8192) rules = it },
@@ -511,15 +511,15 @@ private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState) {
             enabled = !running,
         )
         if (running) {
-            OutlinedButton(onClick = { service?.stopProxy() }) { Text("Stop proxy") }
+            OutlinedButton(onClick = { service?.stopProxy() }) { Text("Turn filtered internet off") }
         } else {
             OutlinedButton(
                 enabled = direct && hotspotState == HotspotState.ACTIVE && service != null,
                 onClick = { service?.startProxy(rules) },
-            ) { Text("Start proxy") }
+            ) { Text("Turn filtered internet on") }
             if (!direct || hotspotState != HotspotState.ACTIVE) Text("Start the SwitchNest Wi-Fi Direct hotspot first.")
         }
-        Text(service?.proxyStatus ?: "Proxy off")
+        Text(service?.proxyStatus ?: "Filtered internet is off")
         ProxyDebugSettings(HotspotService.proxyDebugLog)
     }
 }
@@ -588,6 +588,7 @@ private fun ProxyDebugSettings(log: ProxyDebugLog) {
                                     HitLabel("Pass ${hits.passed}", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
                                     HitLabel("Block ${hits.blocked}", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
                                     if (hits.errors > 0) Text("Error ${hits.errors}", style = MaterialTheme.typography.labelMedium)
+                                    if (hits.local > 0) Text("Local ${hits.local}", style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }

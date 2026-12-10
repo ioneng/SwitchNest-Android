@@ -15,16 +15,53 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 
 internal class FilteredProxy(
-    private val address: Inet4Address,
+    val address: Inet4Address,
     private val prefix: Int,
-    private val hotspotInterface: String,
-    private val upstream: Network?,
-    private val lan: Network?,
-    private val allowlist: ProxyAllowlist,
     private val debug: ProxyDebugLog,
 ) : AutoCloseable {
     companion object {
-        const val PORT = 8081
+        const val PORT = 8080
+    }
+
+    class InternetAccess(
+        val hotspotInterface: String,
+        val upstream: Network?,
+        val lan: Network?,
+        val allowlist: ProxyAllowlist,
+    ) {
+        fun hasRoute() = upstream?.let(NetworkRoutes::isValidatedInternet) == true ||
+            lan?.let { NetworkRoutes.isProxyLan(it, hotspotInterface) } == true
+    }
+
+    val local = LocalHttpTest.Stats()
+    @Volatile private var internet: InternetAccess? = null
+    private val tunnels = mutableMapOf<Socket, Socket>()
+
+    @Synchronized fun enableInternet(access: InternetAccess) {
+        check(isRunning() && access.hasRoute())
+        internet = access
+    }
+
+    @Synchronized fun disableInternet() {
+        internet = null
+        tunnels.forEach { (remote, client) ->
+            runCatching { remote.close() }
+            runCatching { client.close() }
+        }
+        tunnels.clear()
+    }
+
+    fun internetAvailable() = internet?.hasRoute() == true
+
+    @Synchronized private fun trackTunnel(client: Socket, remote: Socket, access: InternetAccess): Boolean {
+        if (!running || internet !== access) return false
+        tunnels[remote] = client
+        return true
+    }
+
+    @Synchronized private fun releaseTunnel(remote: Socket) {
+        tunnels.remove(remote)
+        runCatching { remote.close() }
     }
 
     private val peers = HotspotDiscovery.hosts(address.address, prefix).map(InetAddress::getByAddress).toSet()
@@ -33,13 +70,10 @@ internal class FilteredProxy(
     private val slots = Semaphore(4)
     private val sockets = mutableSetOf<Socket>()
     @Volatile private var running = false
-    private fun hasRoute() = upstream?.let(NetworkRoutes::isValidatedInternet) == true ||
-        lan?.let { NetworkRoutes.isProxyLan(it, hotspotInterface) } == true
-
-    fun isAvailable() = running && !listener.isClosed && hasRoute()
+    fun isRunning() = running && !listener.isClosed
 
     @Synchronized fun start() {
-        check(!running && !listener.isClosed && hasRoute())
+        check(!running && !listener.isClosed)
         require(address.isSiteLocalAddress)
         try {
             listener.bind(InetSocketAddress(address, PORT), 8)
@@ -69,10 +103,8 @@ internal class FilteredProxy(
                     debug.update(attempt, result = ProxyDebugLog.Result.ERROR, detail = "Proxy stopped")
                     continue
                 }
-                if (s.inetAddress !in peers || !isAvailable()) {
-                    val peerDenied = s.inetAddress !in peers
-                    debug.update(attempt, result = if (peerDenied) ProxyDebugLog.Result.BLOCK else ProxyDebugLog.Result.ERROR,
-                        detail = if (peerDenied) "Outside hotspot subnet" else "Proxy unavailable")
+                if (s.inetAddress !in peers) {
+                    debug.update(attempt, result = ProxyDebugLog.Result.BLOCK, detail = "Outside hotspot subnet")
                     release(s)
                     continue
                 }
@@ -106,7 +138,7 @@ internal class FilteredProxy(
         val header = ByteArrayOutputStream()
         val deadline = System.nanoTime() + 5_000_000_000L
         var tail = 0
-        while (header.size() < 8192 && System.nanoTime() < deadline) {
+        while (header.size() < 16384 && System.nanoTime() < deadline) {
             val b = input.read()
             if (b < 0 || b >= 127 || (b < 32 && b != 9 && b != 10 && b != 13)) return null
             header.write(b)
@@ -131,20 +163,27 @@ internal class FilteredProxy(
         try {
             val header = readHeader(client) ?: return deny(client, attempt, "Invalid request")
             if (attempt != null) debug.update(attempt, target = proxyLogDestination(header))
-            val target = allowlist.target(header.substringBefore("\r\n"))
+            val localReply = LocalHttpTest.reply(header, address.hostAddress.orEmpty())
+            if (localReply != null) {
+                local.send(client, header, localReply)
+                debug.update(attempt, result = ProxyDebugLog.Result.LOCAL, detail = "Local HTTP response")
+                return
+            }
+
+            val access = internet
+            if (access == null) {
+                debug.update(attempt, result = ProxyDebugLog.Result.BLOCK, detail = "Filtered internet off")
+                respond(client, if (header.startsWith("CONNECT ")) "403 Forbidden" else "404 Not Found")
+                return
+            }
+            val target = access.allowlist.target(header.substringBefore("\r\n"))
                 ?: return deny(client, attempt, "Request or destination denied")
-            val headers = header.split("\r\n").drop(1).filter { it.isNotEmpty() }
-            if (headers.any { line ->
+            if (header.length > 8192 || header.lineSequence().drop(1).any { line ->
                 val key = line.substringBefore(':').trim()
                 key.equals("Transfer-Encoding", true) ||
                     (key.equals("Content-Length", true) && line.substringAfter(':').trim() != "0")
             }) {
-                return deny(client, attempt, "Request body denied")
-            }
-            if (!isAvailable()) {
-                debug.update(attempt, result = ProxyDebugLog.Result.ERROR, detail = "Upstream unavailable")
-                respond(client, "503 Service Unavailable")
-                return
+                return deny(client, attempt, "Request headers or body denied")
             }
             val literal = target.address
             val route = if (literal != null && ProxyDestination.privateLanAddress(literal)) {
@@ -152,9 +191,9 @@ internal class FilteredProxy(
                     NetworkInterface.getByInetAddress(literal) != null) {
                     return deny(client, attempt, "Destination on phone or hotspot")
                 }
-                lan?.takeIf { NetworkRoutes.isProxyLan(it, hotspotInterface) }
+                access.lan?.takeIf { NetworkRoutes.isProxyLan(it, access.hotspotInterface) }
             } else {
-                upstream?.takeIf(NetworkRoutes::isValidatedInternet)
+                access.upstream?.takeIf(NetworkRoutes::isValidatedInternet)
             }
             if (route == null) {
                 debug.update(attempt, result = ProxyDebugLog.Result.ERROR, detail = "Upstream unavailable")
@@ -166,12 +205,11 @@ internal class FilteredProxy(
             if (attempt != null) debug.update(attempt, upstream = destination.hostAddress)
             val socket = route.socketFactory.createSocket()
             remote = socket
-            if (!track(socket)) {
-                debug.update(attempt, result = ProxyDebugLog.Result.ERROR, detail = "Proxy stopped")
-                return
+            if (!trackTunnel(client, socket, access)) {
+                return deny(client, attempt, "Filtered internet off")
             }
             socket.connect(InetSocketAddress(destination, 443), 7000)
-            if (!isAvailable()) {
+            if (internet !== access || !access.hasRoute()) {
                 debug.update(attempt, result = ProxyDebugLog.Result.ERROR, detail = "Upstream unavailable")
                 return
             }
@@ -199,7 +237,7 @@ internal class FilteredProxy(
                 debug.update(attempt, result = ProxyDebugLog.Result.ERROR, detail = detail)
                 runCatching { respond(client, "502 Bad Gateway") }
             }
-        } finally { remote?.let(::release) }
+        } finally { remote?.let(::releaseTunnel) }
     }
     private fun relay(source: Socket, target: Socket) {
         val input = source.getInputStream()
@@ -215,6 +253,7 @@ internal class FilteredProxy(
     }
     @Synchronized override fun close() {
         running = false
+        disableInternet()
         runCatching { listener.close() }
         sockets.forEach { runCatching { it.close() } }
         sockets.clear()

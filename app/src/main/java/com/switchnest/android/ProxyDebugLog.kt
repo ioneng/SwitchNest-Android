@@ -17,7 +17,7 @@ internal class ProxyDebugLog(
         const val UNKNOWN = "No destination received"
     }
 
-    enum class Result { PENDING, PASS, BLOCK, ERROR }
+    enum class Result { PENDING, PASS, BLOCK, ERROR, LOCAL }
 
     class Attempt internal constructor(val client: String, val time: Long, val date: Instant, internal val session: Long) {
         var target: String? = null
@@ -30,7 +30,7 @@ internal class ProxyDebugLog(
             internal set
     }
 
-    data class Hits(val attempts: Int, val passed: Int, val blocked: Int, val errors: Int)
+    data class Hits(val attempts: Int, val passed: Int, val blocked: Int, val errors: Int, val local: Int = 0)
     data class View(val hits: Map<String, Hits>, val expiresIn: Long?, val hasFile: Boolean, val omitted: Long)
 
     private val changed = MutableStateFlow(0L)
@@ -103,7 +103,7 @@ internal class ProxyDebugLog(
                 count[attempt.result.ordinal + 1]++
             }
         }
-        val hits = counts.mapValues { (_, count) -> Hits(count[0], count[Result.PASS.ordinal + 1], count[Result.BLOCK.ordinal + 1], count[Result.ERROR.ordinal + 1]) }
+        val hits = counts.mapValues { (_, count) -> Hits(count[0], count[Result.PASS.ordinal + 1], count[Result.BLOCK.ordinal + 1], count[Result.ERROR.ordinal + 1], count[Result.LOCAL.ordinal + 1]) }
         val rotation = if (segments.isEmpty()) null else origin + (current + 1) * WINDOW - now
         return View(hits, listOfNotNull(expiry, rotation).minOrNull(), segments.isNotEmpty(),
             segments.values.sumOf { it.omitted })
