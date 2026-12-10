@@ -524,12 +524,14 @@ private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProxyDebugSettings(log: ProxyDebugLog) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var enabled by remember { mutableStateOf(log.enabled) }
     var view by remember { mutableStateOf(log.view()) }
+    var showLog by rememberSaveable { mutableStateOf(false) }
     var saveStatus by remember { mutableStateOf("") }
     LaunchedEffect(log) {
         log.updates.collectLatest {
@@ -563,24 +565,38 @@ private fun ProxyDebugSettings(log: ProxyDebugLog) {
         }, modifier = Modifier.semantics { contentDescription = "Debug connection log" })
     }
     if (enabled || view.hasFile) {
-        Text("Hits in the last 10 minutes", style = MaterialTheme.typography.titleSmall)
-        if (view.hits.isEmpty()) Text("No proxy attempts in the last 10 minutes")
-        else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(view.hits.entries.sortedWith(compareByDescending<Map.Entry<String, ProxyDebugLog.Hits>> { it.value.attempts }.thenBy { it.key }), key = { it.key }) { (target, hits) ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(target, style = MaterialTheme.typography.bodyMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("${hits.attempts} attempts", style = MaterialTheme.typography.labelMedium)
-                        HitLabel("Pass ${hits.passed}", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-                        HitLabel("Block ${hits.blocked}", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
-                        if (hits.errors > 0) Text("Error ${hits.errors}", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { showLog = true }) { Text("Show log") }
+            OutlinedButton(enabled = view.hasFile, onClick = { saveLog.launch("switchnest-proxy-log.txt") }) { Text("Save log") }
         }
-        if (view.omitted > 0) Text("Log limit reached. ${view.omitted} attempts omitted.")
-        OutlinedButton(enabled = view.hasFile, onClick = { saveLog.launch("switchnest-proxy-log.txt") }) { Text("Save log") }
         Text("The text file includes both retained 10-minute log segments.", style = MaterialTheme.typography.bodySmall)
+    }
+    if (showLog) {
+        AlertDialog(
+            onDismissRequest = { showLog = false },
+            title = { Text("Live connection log") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Hits in the last 10 minutes", style = MaterialTheme.typography.titleSmall)
+                    if (view.hits.isEmpty()) Text("No proxy attempts in the last 10 minutes")
+                    else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(view.hits.entries.sortedWith(compareByDescending<Map.Entry<String, ProxyDebugLog.Hits>> { it.value.attempts }.thenBy { it.key }), key = { it.key }) { (target, hits) ->
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(target, style = MaterialTheme.typography.bodyMedium)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("${hits.attempts} attempts", style = MaterialTheme.typography.labelMedium)
+                                    HitLabel("Pass ${hits.passed}", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                                    HitLabel("Block ${hits.blocked}", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+                                    if (hits.errors > 0) Text("Error ${hits.errors}", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                    if (view.omitted > 0) Text("Log limit reached. ${view.omitted} attempts omitted.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { showLog = false }) { Text("Close") } },
+        )
     }
     if (saveStatus.isNotBlank()) Text(saveStatus, style = MaterialTheme.typography.bodySmall)
 }
