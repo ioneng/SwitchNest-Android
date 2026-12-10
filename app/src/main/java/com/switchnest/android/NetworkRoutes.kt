@@ -17,6 +17,24 @@ object NetworkRoutes {
                 cm.getLinkProperties(n)?.linkAddresses?.any { it.address == source } == true
         }
     }
+    internal fun isValidatedInternet(network: Network): Boolean {
+        val caps = manager?.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+    }
+
+    internal fun proxyUpstream(hotspotInterface: String): Network? {
+        val cm = manager ?: return null
+        val candidates = cm.allNetworks.filter { network ->
+            val name = cm.getLinkProperties(network)?.interfaceName
+            name != null && name != hotspotInterface && isValidatedInternet(network)
+        }
+        return cm.activeNetwork?.takeIf { it in candidates } ?: candidates.firstOrNull()
+    }
+
     fun internet(url: URL): URLConnection {
         val cm = manager ?: return url.openConnection()
         val networks = cm.allNetworks.filter { n ->

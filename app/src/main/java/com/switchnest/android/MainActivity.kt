@@ -353,10 +353,11 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                             Text("The first connection test may fail. Continue until you see Change Settings (network settings).",color=MaterialTheme.colorScheme.tertiary)
                             HorizontalDivider()
                             Text("3. Configure network settings",style=MaterialTheme.typography.titleMedium)
+                            val proxyPort = if (HotspotService.instance?.proxyActive == true) FilteredProxy.PORT else 8080
                             Text("Select Change Settings and enter these values:")
                             Card(Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                                    listOf("IP address" to "Automatic","DNS" to "Automatic","Proxy settings" to "On","Server" to hotspotIp.ifEmpty { "Start hotspot first" },"Port" to "8080","Authentication" to "Off").forEach { (label,value) ->
+                                    listOf("IP address" to "Automatic","DNS" to "Automatic","Proxy settings" to "On","Server" to hotspotIp.ifEmpty { "Start hotspot first" },"Port" to proxyPort.toString(),"Authentication" to "Off").forEach { (label,value) ->
                                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                             Text(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
                                             Text(value,color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.bodyMedium)
@@ -438,6 +439,7 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 }
                 if(!canChange) Text("Stop the hotspot and finish active transfers or discovery before changing mode.",style=MaterialTheme.typography.bodySmall)
             }
+            FilteredProxySettings(direct, hotspot.state)
             SettingsSection("Advanced diagnostics","Manual FTP and network tools",advanced,{advanced=!advanced}) {
                 Text(hotspot.message)
                 Text("Gateway: "+hotspotIp.ifEmpty { "Not detected" })
@@ -477,6 +479,39 @@ fun Dashboard(hotspot: HotspotUi, start: () -> Unit, stop: () -> Unit, diagnosti
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("filtered_proxy", Context.MODE_PRIVATE) }
+    var rules by rememberSaveable { mutableStateOf(prefs.getString("allowlist", ProxyAllowlist.defaultRules).orEmpty()) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val service = HotspotService.instance
+    val running = service?.proxyActive == true
+    SettingsSection("Filtered internet", if (running) "Proxy running" else "Proxy off", expanded, { expanded = !expanded }) {
+        Text("On the Switch, set the HTTP proxy to the address and port shown below. Only allowlisted HTTPS connections through the proxy are permitted.")
+        OutlinedTextField(
+            value = rules,
+            onValueChange = { if (it.length <= 8192) rules = it },
+            label = { Text("Allowed hostnames") },
+            supportingText = { Text("One per line. *.example.com allows subdomains.") },
+            minLines = 3,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !running,
+        )
+        if (running) {
+            OutlinedButton(onClick = { service?.stopProxy() }) { Text("Stop proxy") }
+        } else {
+            OutlinedButton(
+                enabled = direct && hotspotState == HotspotState.ACTIVE && service != null,
+                onClick = { service?.startProxy(rules) },
+            ) { Text("Start proxy") }
+            if (!direct || hotspotState != HotspotState.ACTIVE) Text("Start the SwitchNest Wi-Fi Direct hotspot first.")
+        }
+        Text(service?.proxyStatus ?: "Proxy off")
     }
 }
 

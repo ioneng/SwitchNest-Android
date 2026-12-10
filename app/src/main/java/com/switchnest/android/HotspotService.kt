@@ -54,6 +54,9 @@ class HotspotService : Service() {
             val token = generation
             val oldIp = hotspotIp
             detectHotspotIp()
+            if (proxy != null && (oldIp != hotspotIp || !proxyNetworkAvailable())) {
+                stopProxy("Proxy stopped because the network changed")
+            }
             if (oldIp != hotspotIp) {
                 detectedEndpoint = null
                 stopHttp()
@@ -275,6 +278,51 @@ class HotspotService : Service() {
             refreshHttp.run()
         } catch (e: Exception) { httpStatus = "HTTP test unavailable: ${e.message}" }
     }
+    private var proxy by mutableStateOf<FilteredProxy?>(null)
+    val proxyActive get() = proxy != null
+    var proxyStatus by mutableStateOf("Proxy off")
+        private set
+
+    private fun proxyInterface(): InterfaceAddress {
+        check(ui.state == HotspotState.ACTIVE && direct && ownsGroup) { "Start the SwitchNest Wi-Fi Direct hotspot first" }
+        val name = checkNotNull(directInterface)
+        val link = candidates().singleOrNull() ?: error("Wi-Fi Direct address unavailable")
+        val overlaps = NetworkInterface.getNetworkInterfaces().toList().any { iface ->
+            iface.isUp && iface.name != name && iface.interfaceAddresses.any { other ->
+                ProxyDestination.overlaps(link, other)
+            }
+        }
+        check(!overlaps) { "Another phone interface overlaps the hotspot subnet" }
+        return link
+    }
+
+    private fun proxyNetworkAvailable(): Boolean =
+        proxy?.isAvailable() == true && runCatching { proxyInterface() }.isSuccess
+
+    fun startProxy(rules: String) {
+        if (proxyActive) return
+        try {
+            val link = proxyInterface()
+            val allowlist = ProxyAllowlist.parse(rules)
+            val upstream = NetworkRoutes.proxyUpstream(checkNotNull(directInterface))
+                ?: error("No validated Wi-Fi or mobile data connection")
+            val address = link.address as Inet4Address
+            val server = FilteredProxy(address, link.networkPrefixLength.toInt(), upstream, allowlist)
+            server.start()
+            proxy = server
+            proxyStatus = "Proxy address ${address.hostAddress}:${FilteredProxy.PORT}"
+            getSharedPreferences("filtered_proxy", MODE_PRIVATE).edit().putString("allowlist", rules).apply()
+        } catch (e: Exception) {
+            stopProxy(e.message ?: "Unable to start the proxy")
+        }
+    }
+
+    fun stopProxy(status: String = "Proxy off") {
+        proxy?.close()
+        proxy = null
+        proxyStatus = status
+    }
+
     private var dns: DnsService? = null
     var dnsStatus by mutableStateOf("DNS stopped")
         private set
@@ -444,6 +492,7 @@ class HotspotService : Service() {
         ticker.removeCallbacks(health)
         groupCheckPending = false
         ticker.removeCallbacks(retry)
+        stopProxy()
         stopHttp()
         stopDns()
         directInterface = null
