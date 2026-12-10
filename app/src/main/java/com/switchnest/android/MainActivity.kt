@@ -19,6 +19,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -26,12 +28,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
@@ -512,6 +520,75 @@ private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState) {
             if (!direct || hotspotState != HotspotState.ACTIVE) Text("Start the SwitchNest Wi-Fi Direct hotspot first.")
         }
         Text(service?.proxyStatus ?: "Proxy off")
+        ProxyDebugSettings(HotspotService.proxyDebugLog)
+    }
+}
+
+@Composable
+private fun ProxyDebugSettings(log: ProxyDebugLog) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var enabled by remember { mutableStateOf(log.enabled) }
+    var view by remember { mutableStateOf(log.view()) }
+    var saveStatus by remember { mutableStateOf("") }
+    LaunchedEffect(log) {
+        log.updates.collectLatest {
+            while (true) {
+                view = log.view()
+                delay(view.expiresIn ?: break)
+            }
+        }
+    }
+    val saveLog = androidx.activity.compose.rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) scope.launch {
+            saveStatus = withContext(Dispatchers.IO) {
+                runCatching {
+                    val contents = log.export()
+                    checkNotNull(context.contentResolver.openOutputStream(uri)).bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(contents)
+                    }
+                }.fold({ "Proxy log saved" }, { "Could not save the proxy log" })
+            }
+        }
+    }
+
+    HorizontalDivider()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Debug connection log", Modifier.weight(1f))
+        Switch(checked = enabled, onCheckedChange = {
+            log.enable(it)
+            enabled = it
+        }, modifier = Modifier.semantics { contentDescription = "Debug connection log" })
+    }
+    if (enabled || view.hasFile) {
+        Text("Hits in the last 10 minutes", style = MaterialTheme.typography.titleSmall)
+        if (view.hits.isEmpty()) Text("No proxy attempts in the last 10 minutes")
+        else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(view.hits.entries.sortedWith(compareByDescending<Map.Entry<String, ProxyDebugLog.Hits>> { it.value.attempts }.thenBy { it.key }), key = { it.key }) { (target, hits) ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(target, style = MaterialTheme.typography.bodyMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("${hits.attempts} attempts", style = MaterialTheme.typography.labelMedium)
+                        HitLabel("Pass ${hits.passed}", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                        HitLabel("Block ${hits.blocked}", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+                        if (hits.errors > 0) Text("Error ${hits.errors}", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+        if (view.omitted > 0) Text("Log limit reached. ${view.omitted} attempts omitted.")
+        OutlinedButton(enabled = view.hasFile, onClick = { saveLog.launch("switchnest-proxy-log.txt") }) { Text("Save log") }
+        Text("The text file includes both retained 10-minute log segments.", style = MaterialTheme.typography.bodySmall)
+    }
+    if (saveStatus.isNotBlank()) Text(saveStatus, style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun HitLabel(label: String, background: Color, foreground: Color) {
+    Surface(color = background, contentColor = foreground, shape = MaterialTheme.shapes.extraSmall) {
+        Text(label, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 

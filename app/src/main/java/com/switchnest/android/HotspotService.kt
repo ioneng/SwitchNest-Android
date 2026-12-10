@@ -35,6 +35,7 @@ internal fun matchesDirectGroup(
 
 class HotspotService : Service() {
     companion object {
+        internal val proxyDebugLog = ProxyDebugLog()
         internal const val RESTORE_DIRECT = "RESTORE_DIRECT"
         internal const val DIRECT_GROUP_OWNED = "direct_group_owned"
         var instance by mutableStateOf<HotspotService?>(null)
@@ -309,7 +310,7 @@ class HotspotService : Service() {
             val lan = NetworkRoutes.proxyLan(interfaceName)
             check(upstream != null || lan != null) { "No Wi-Fi or validated internet connection" }
             val address = link.address as Inet4Address
-            val server = FilteredProxy(address, link.networkPrefixLength.toInt(), interfaceName, upstream, lan, allowlist)
+            val server = FilteredProxy(address, link.networkPrefixLength.toInt(), interfaceName, upstream, lan, allowlist, proxyDebugLog)
             server.start()
             proxy = server
             proxyStatus = "Proxy address ${address.hostAddress}:${FilteredProxy.PORT}"
