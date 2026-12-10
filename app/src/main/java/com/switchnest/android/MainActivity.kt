@@ -491,12 +491,12 @@ private fun FilteredProxySettings(direct: Boolean, hotspotState: HotspotState) {
     val service = HotspotService.instance
     val running = service?.proxyActive == true
     SettingsSection("Filtered internet", if (running) "Proxy running" else "Proxy off", expanded, { expanded = !expanded }) {
-        Text("On the Switch, set the HTTP proxy to the address and port shown below. Only allowlisted HTTPS connections through the proxy are permitted.")
+        Text("On the Switch, set the HTTP proxy to the address and port shown below. The proxy allows HTTPS connections to listed names and IP addresses. Private addresses use the phone’s Wi-Fi.")
         OutlinedTextField(
             value = rules,
             onValueChange = { if (it.length <= 8192) rules = it },
-            label = { Text("Allowed hostnames") },
-            supportingText = { Text("One per line. *.example.com allows subdomains.") },
+            label = { Text("Allowlist") },
+            supportingText = { Text("One hostname, IP address, or CIDR range per line. *.example.com allows subdomains.") },
             minLines = 3,
             maxLines = 6,
             modifier = Modifier.fillMaxWidth(),

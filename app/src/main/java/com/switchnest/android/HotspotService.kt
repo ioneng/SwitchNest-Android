@@ -304,10 +304,12 @@ class HotspotService : Service() {
         try {
             val link = proxyInterface()
             val allowlist = ProxyAllowlist.parse(rules)
-            val upstream = NetworkRoutes.proxyUpstream(checkNotNull(directInterface))
-                ?: error("No validated Wi-Fi or mobile data connection")
+            val interfaceName = checkNotNull(directInterface)
+            val upstream = NetworkRoutes.proxyUpstream(interfaceName)
+            val lan = NetworkRoutes.proxyLan(interfaceName)
+            check(upstream != null || lan != null) { "No Wi-Fi or validated internet connection" }
             val address = link.address as Inet4Address
-            val server = FilteredProxy(address, link.networkPrefixLength.toInt(), upstream, allowlist)
+            val server = FilteredProxy(address, link.networkPrefixLength.toInt(), interfaceName, upstream, lan, allowlist)
             server.start()
             proxy = server
             proxyStatus = "Proxy address ${address.hostAddress}:${FilteredProxy.PORT}"

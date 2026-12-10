@@ -35,6 +35,21 @@ object NetworkRoutes {
         return cm.activeNetwork?.takeIf { it in candidates } ?: candidates.firstOrNull()
     }
 
+    internal fun isProxyLan(network: Network, hotspotInterface: String): Boolean {
+        val cm = manager ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        val name = cm.getLinkProperties(network)?.interfaceName ?: return false
+        return name != hotspotInterface &&
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    }
+
+    internal fun proxyLan(hotspotInterface: String): Network? {
+        val cm = manager ?: return null
+        val networks = cm.allNetworks.filter { isProxyLan(it, hotspotInterface) }
+        return cm.activeNetwork?.takeIf { it in networks } ?: networks.singleOrNull()
+    }
+
     fun internet(url: URL): URLConnection {
         val cm = manager ?: return url.openConnection()
         val networks = cm.allNetworks.filter { n ->

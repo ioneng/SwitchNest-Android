@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -12,8 +13,10 @@ import java.util.concurrent.Semaphore
 
 internal class FilteredProxy(
     private val address: Inet4Address,
-    prefix: Int,
-    private val upstream: Network,
+    private val prefix: Int,
+    private val hotspotInterface: String,
+    private val upstream: Network?,
+    private val lan: Network?,
     private val allowlist: ProxyAllowlist,
 ) : AutoCloseable {
     companion object {
@@ -26,10 +29,13 @@ internal class FilteredProxy(
     private val slots = Semaphore(4)
     private val sockets = mutableSetOf<Socket>()
     @Volatile private var running = false
-    fun isAvailable() = running && !listener.isClosed && NetworkRoutes.isValidatedInternet(upstream)
+    private fun hasRoute() = upstream?.let(NetworkRoutes::isValidatedInternet) == true ||
+        lan?.let { NetworkRoutes.isProxyLan(it, hotspotInterface) } == true
+
+    fun isAvailable() = running && !listener.isClosed && hasRoute()
 
     @Synchronized fun start() {
-        check(!running && !listener.isClosed && NetworkRoutes.isValidatedInternet(upstream))
+        check(!running && !listener.isClosed && hasRoute())
         require(address.isSiteLocalAddress)
         try {
             listener.bind(InetSocketAddress(address, PORT), 8)
@@ -111,7 +117,7 @@ internal class FilteredProxy(
         var established = false
         try {
             val header = readHeader(client) ?: return deny(client)
-            val host = allowlist.target(header.substringBefore("\r\n")) ?: return deny(client)
+            val target = allowlist.target(header.substringBefore("\r\n")) ?: return deny(client)
             val headers = header.split("\r\n").drop(1).filter { it.isNotEmpty() }
             if (headers.any { line ->
                 val key = line.substringBefore(':').trim()
@@ -124,9 +130,23 @@ internal class FilteredProxy(
                 respond(client, "503 Service Unavailable")
                 return
             }
-            val destination = upstream.getAllByName(host).firstOrNull(ProxyDestination::publicIpv4)
+            val literal = target.address
+            val route = if (literal != null && ProxyDestination.privateLanAddress(literal)) {
+                if (ProxyDestination.overlaps(address, prefix, literal, 32) ||
+                    NetworkInterface.getByInetAddress(literal) != null) {
+                    return deny(client)
+                }
+                lan?.takeIf { NetworkRoutes.isProxyLan(it, hotspotInterface) }
+            } else {
+                upstream?.takeIf(NetworkRoutes::isValidatedInternet)
+            }
+            if (route == null) {
+                respond(client, "503 Service Unavailable")
+                return
+            }
+            val destination = literal ?: route.getAllByName(target.host).firstOrNull(ProxyDestination::publicIpv4)
                 ?: error("No permitted public IPv4 address")
-            val socket = upstream.socketFactory.createSocket()
+            val socket = route.socketFactory.createSocket()
             remote = socket
             if (!track(socket)) return
             socket.connect(InetSocketAddress(destination, 443), 7000)
